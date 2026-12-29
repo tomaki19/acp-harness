@@ -7,10 +7,13 @@
 //! * host must match the configured allowlist (if any);
 //! * every hostname is resolved and **all** resulting addresses must be
 //!   public unless private networks are explicitly permitted;
+//! * the client's own resolver applies the same rule at connect time, so a
+//!   name that answers publicly for the check and privately for the connection
+//!   (DNS rebinding) is refused;
 //! * redirects are followed manually so each hop is re-checked;
 //! * response size and time are bounded.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use std::time::Duration;
 
@@ -19,6 +22,43 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolOutcome;
 use crate::config::BrowserConfig;
+
+/// A resolver that refuses to hand back a private address.
+///
+/// Checking a URL's host with a separate lookup is not enough: the name is
+/// resolved twice — once for the check, once by the HTTP client — and a hostile
+/// name can answer publicly the first time and with `127.0.0.1` the second. This
+/// applies the same rule at connect time, which is the only lookup that matters
+/// for where the bytes go.
+#[derive(Debug, Clone, Copy)]
+pub struct PublicOnlyResolver {
+    pub allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let addresses: Vec<SocketAddr> = resolved.collect();
+            if !allow_private {
+                if addresses.is_empty() {
+                    return Err(format!("{host} did not resolve to any address").into());
+                }
+                if let Some(bad) = addresses.iter().find(|addr| !is_public(addr.ip())) {
+                    return Err(format!(
+                        "{host} resolves to {} — private or loopback address refused",
+                        bad.ip()
+                    )
+                    .into());
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addresses.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 pub async fn fetch_url(
     http: &reqwest::Client,
@@ -637,6 +677,26 @@ mod tests {
 
         let url = reqwest::Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
         assert!(check_target(&url, &config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_connect_time_resolver_refuses_private_addresses() {
+        use reqwest::dns::Resolve;
+
+        // `localhost` resolves to loopback without any network access, which is
+        // exactly the answer a rebinding name would eventually give.
+        let resolver = PublicOnlyResolver { allow_private: false };
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let error = resolver.resolve(name).await.err().expect("must be refused");
+        let text = error.to_string();
+        assert!(text.contains("private or loopback"), "{text}");
+
+        // With private networks explicitly allowed, the same name resolves.
+        let resolver = PublicOnlyResolver { allow_private: true };
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let addresses: Vec<_> = resolver.resolve(name).await.unwrap().collect();
+        assert!(!addresses.is_empty());
+        assert!(addresses.iter().all(|addr| addr.ip().is_loopback()));
     }
 
     #[test]

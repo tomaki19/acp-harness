@@ -122,11 +122,20 @@ impl ToolRegistry {
         depth: usize,
         session_id: impl Into<String>,
     ) -> Result<Self> {
+        // The resolver re-applies the public-address rule at connect time, so a
+        // name that answers publicly for the URL check and privately for the
+        // connection cannot reach this host. Proxy discovery is disabled
+        // because a proxy would make the connection to an address the check
+        // never saw.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(config.browser.timeout_secs))
             .user_agent(config.browser.user_agent.clone())
+            .dns_resolver(std::sync::Arc::new(browser::PublicOnlyResolver {
+                allow_private: config.browser.allow_private_networks,
+            }))
+            .no_proxy()
             .build()?;
         Ok(Self {
             workspace,
@@ -469,6 +478,12 @@ impl ToolRegistry {
             Ok(p) => p,
             Err(e) => return ToolOutcome::err(e.to_string()),
         };
+        // Snapshot before the read, so the record describes the file the user
+        // is asked about rather than one that already moved under us.
+        let before = match self.workspace.snapshot(&resolved) {
+            Ok(identity) => identity,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
         let original = match tokio::fs::read_to_string(&resolved).await {
             Ok(text) => text,
             Err(e) => return ToolOutcome::err(format!("reading {path}: {e}")),
@@ -486,10 +501,6 @@ impl ToolRegistry {
                 ));
             }
         }
-        let before = match self.workspace.snapshot(&resolved) {
-            Ok(identity) => identity,
-            Err(e) => return ToolOutcome::err(e.to_string()),
-        };
         if let Some(reason) = self
             .gate(
                 Action::Write,
@@ -504,6 +515,20 @@ impl ToolRegistry {
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
+        }
+        // An approval can take minutes, and an editor saving in place keeps the
+        // inode, so the identity check alone would pass. Re-read and require the
+        // content this edit was computed from: writing `original` back over a
+        // fresh save would silently discard the user's work.
+        match tokio::fs::read_to_string(&resolved).await {
+            Ok(current) if current == original => {}
+            Ok(_) => {
+                return ToolOutcome::err(format!(
+                    "{path} changed while the edit was awaiting approval; refusing to overwrite it. \
+                     Re-read the file and apply the edit again."
+                ));
+            }
+            Err(e) => return ToolOutcome::err(format!("re-reading {path}: {e}")),
         }
         let updated = if replace_all {
             original.replace(old, new)
@@ -675,6 +700,100 @@ fn read_gate_targets(name: &str, args: &Value) -> Vec<(Action, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Approves, but first runs `tamper` — the window a real approval prompt
+    /// leaves open.
+    struct TamperingApprover {
+        tamper: Box<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl Approver for TamperingApprover {
+        async fn approve(&self, _request: &ApprovalRequest) -> Decision {
+            (self.tamper)();
+            Decision::Allow
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "acp-harness-tools-{}-{}-{name}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn registry_for(
+        dir: &std::path::Path,
+        approver: Arc<dyn Approver>,
+    ) -> (ToolRegistry, Arc<Config>) {
+        let mut config = Config::default();
+        config.console.approval = crate::config::ApprovalPolicy::OnWriteOrExecute;
+        let config = Arc::new(config);
+        let workspace = Workspace::new(dir, &[]).unwrap();
+        let registry =
+            ToolRegistry::new(workspace, config.clone(), approver, 0, "test-session").unwrap();
+        (registry, config)
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_to_overwrite_a_save_made_during_approval() {
+        let dir = scratch("edit-race");
+        let target = dir.join("notes.md");
+        std::fs::write(&target, "alpha\n").unwrap();
+
+        let saved = target.clone();
+        let approver: Arc<dyn Approver> = Arc::new(TamperingApprover {
+            tamper: Box::new(move || {
+                // The user saves their own work while the prompt is open.
+                std::fs::write(&saved, "alpha\nuser's own line\n").unwrap();
+            }),
+        });
+        let (registry, _config) = registry_for(&dir, approver);
+
+        let args = json!({
+            "path": "notes.md",
+            "old_string": "alpha",
+            "new_string": "beta",
+        });
+        let outcome = registry.execute("edit_file", &args, "call-1", &CancellationToken::new()).await;
+
+        assert!(outcome.is_error, "the edit must be refused: {}", outcome.output);
+        // Either guard may fire first: the identity check sees the changed
+        // timestamps, the content check sees the changed text. Both are
+        // correct; what matters is that the write does not happen.
+        let refused = outcome.output.contains("awaiting approval")
+            || outcome.output.contains("changed after it was approved");
+        assert!(refused, "{}", outcome.output);
+        // The user's save is untouched.
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "alpha\nuser's own line\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_applies_when_nothing_changed() {
+        let dir = scratch("edit-ok");
+        let target = dir.join("notes.md");
+        std::fs::write(&target, "alpha\n").unwrap();
+        let approver: Arc<dyn Approver> = Arc::new(AutoApprover(true));
+        let (registry, _config) = registry_for(&dir, approver);
+
+        let args = json!({
+            "path": "notes.md",
+            "old_string": "alpha",
+            "new_string": "beta",
+        });
+        let outcome = registry.execute("edit_file", &args, "call-2", &CancellationToken::new()).await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "beta\n");
+    }
 
     #[test]
     fn clamp_keeps_head_and_tail() {

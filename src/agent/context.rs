@@ -78,7 +78,13 @@ pub async fn maybe_compact(
     }
 
     let keep = limits.keep_recent_messages.max(2);
-    let split = safe_split_index(&state.messages, keep);
+    let mut split = safe_split_index(&state.messages, keep);
+    // A split can leave the history starting on an assistant message, and some
+    // chat templates reject a conversation that does not open with a user turn.
+    // Drop one more so the tail still starts with the request it answers.
+    if split > 0 && state.messages[split].role != "user" {
+        split = safe_split_index(&state.messages, keep.saturating_add(1));
+    }
     if split == 0 {
         return Ok(Compaction::NotNeeded);
     }
@@ -137,26 +143,18 @@ fn safe_split_index(messages: &[Message], keep: usize) -> usize {
     if messages.len() <= keep {
         return 0;
     }
+    // Walk back off any tool results: a `tool` message is only meaningful next
+    // to the assistant message that requested it, so the kept tail must not
+    // open on one.
+    //
+    // Walking back past *whole* tool exchanges is deliberately not done here.
+    // An assistant message that issued calls already keeps its results, because
+    // those results come after it, so stepping over them is unnecessary — and on
+    // a tool-heavy run every boundary is a tool exchange, which walks the index
+    // all the way to 0 and makes compaction impossible.
     let mut index = messages.len() - keep;
     while index > 0 && messages[index].role == "tool" {
         index -= 1;
-    }
-    // If the message at the boundary is an assistant turn that issued tool
-    // calls, its results are still ahead of us; step back once more.
-    while index > 0 {
-        let message = &messages[index];
-        let issues_calls = message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty());
-        if message.role == "assistant" && issues_calls {
-            index -= 1;
-            while index > 0 && messages[index].role == "tool" {
-                index -= 1;
-            }
-            continue;
-        }
-        break;
     }
     index
 }
@@ -326,6 +324,40 @@ mod tests {
             Message::assistant("d"),
         ];
         assert_eq!(safe_split_index(&messages, 2), 2);
+    }
+
+    #[test]
+    fn a_tool_only_run_can_still_be_compacted() {
+        // One user turn then 40 tool exchanges: the shape a long-horizon run
+        // actually has. The split must be non-zero or compaction never fires.
+        let mut messages = vec![Message::user("do the thing")];
+        for i in 0..40 {
+            messages.push(assistant_with_calls(&format!("c{i}")));
+            messages.push(Message::tool_result(format!("c{i}"), "output"));
+        }
+        for keep in [4usize, 10] {
+            let index = safe_split_index(&messages, keep);
+            assert!(
+                index > 0,
+                "keep={keep}: split 0 on {} messages makes compaction impossible",
+                messages.len()
+            );
+            assert_ne!(messages[index].role, "tool", "keep={keep}: landing on a tool result");
+        }
+    }
+
+    #[test]
+    fn a_split_never_strands_a_tool_result() {
+        // Every boundary that would land on a `tool` message must step back.
+        let mut messages = vec![Message::user("start")];
+        for i in 0..6 {
+            messages.push(assistant_with_calls(&format!("c{i}")));
+            messages.push(Message::tool_result(format!("c{i}"), "output"));
+        }
+        for keep in 2..messages.len() {
+            let index = safe_split_index(&messages, keep);
+            assert_ne!(messages[index].role, "tool", "keep={keep}");
+        }
     }
 
     #[test]

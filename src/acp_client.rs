@@ -166,6 +166,12 @@ pub async fn delegate(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
+    // `run` drives the whole ACP connection. It must be polled for the peer to be
+    // spoken to at all, and its error is the only explanation available when the
+    // peer dies early — dropping it unpolled turns every failure into a wait for
+    // the timeout.
+    tokio::pin!(run);
+
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("delegation cancelled")),
@@ -173,13 +179,21 @@ pub async fn delegate(
             "peer agent did not finish within {}s",
             timeout.as_secs()
         )),
+        driven = &mut run => match driven {
+            // The connection ended without the callback sending an outcome.
+            Ok(()) => match result_rx.try_recv() {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("peer connection closed without answering")),
+            },
+            Err(error) => Err(anyhow::Error::new(error).context("peer connection failed")),
+        },
         message = result_rx.recv() => match message {
             Some(result) => result,
             None => Err(anyhow::anyhow!("peer closed without answering")),
         },
     };
 
-    // Drop the connection future and take the process with it.
+    // Take the process with the connection.
     drop(run);
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -244,6 +258,67 @@ async fn drive_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes a stub ACP peer that answers initialize, session/new, and one
+    /// prompt. Returns its path, or `None` when python3 is unavailable.
+    fn stub_peer() -> Option<std::path::PathBuf> {
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, mid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {}}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "peer-session"}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "peer says hi"}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid,
+              "error": {"code": -32601, "message": "unknown method"}})
+"#;
+        let dir = std::env::temp_dir().join(format!("acp-harness-peer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("peer.py");
+        std::fs::write(&path, script).ok()?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).ok()?;
+        Some(path)
+    }
+
+    #[tokio::test]
+    async fn a_live_peer_answers_the_prompt() {
+        // The connection future must actually be polled. When it was merely
+        // constructed and dropped, this call waited out the whole timeout and
+        // reported a failure even though the peer was healthy.
+        let Some(peer) = stub_peer() else {
+            return; // no python3 in this environment
+        };
+        let outcome = delegate(
+            peer.to_str().unwrap(),
+            &[],
+            Path::new("/tmp"),
+            "say hi",
+            Arc::new(crate::tools::AutoApprover(true)),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("a healthy peer must answer");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        assert!(outcome.text.contains("peer says hi"), "{}", outcome.text);
+    }
 
     #[tokio::test]
     async fn missing_peer_binary_is_reported_clearly() {

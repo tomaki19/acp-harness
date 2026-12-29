@@ -86,20 +86,26 @@ fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String>
     args.extend(["--tmpfs".into(), "/run".into()]);
     args.extend(["--tmpfs".into(), "/var/tmp".into()]);
 
-    // The workspace itself is the only writable host content. Bind each root
-    // that is not already covered by a system path.
-    for root in roots {
-        let target = root.to_string_lossy().to_string();
-        args.extend(["--bind".into(), target.clone(), target]);
-    }
-
     // A toolchain under the user's home is useful but must stay read-only.
+    //
+    // This MUST come before the workspace roots. Mounts stack, and the last
+    // bind over a path wins: binding a read-only `$HOME` after a workspace that
+    // lives under it silently makes that workspace read-only, so every command
+    // that writes to the project fails with "Read-only file system".
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         if home.is_dir() && !roots.iter().any(|root| home.starts_with(root)) {
             let target = home.to_string_lossy().to_string();
             args.extend(["--ro-bind".into(), target.clone(), target]);
         }
+    }
+
+    // The workspace itself is the only writable host content. Bind each root
+    // that is not already covered by a system path. Last, so it wins over the
+    // read-only home above.
+    for root in roots {
+        let target = root.to_string_lossy().to_string();
+        args.extend(["--bind".into(), target.clone(), target]);
     }
 
     if !allow_network {
@@ -527,5 +533,38 @@ mod fail_closed_tests {
             }
         }
         assert!(plan.contains(&"--die-with-parent".to_string()));
+    }
+
+    #[test]
+    fn a_workspace_under_home_stays_writable() {
+        // Ordering cannot be checked by inspecting flags alone: the plan looks
+        // correct either way and only the outcome differs. A read-only `$HOME`
+        // bind emitted after the workspace bind shadows it, and every write
+        // fails with "Read-only file system".
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME set"));
+        if !home.is_dir() {
+            return;
+        }
+        let Ok(dir) = tempfile::tempdir_in(&home) else {
+            return; // home not writable for this user; nothing to assert
+        };
+        let root = dir.path().canonicalize().expect("canonical");
+        let plan = mount_plan(&root, std::slice::from_ref(&root), false);
+
+        // The read-only home must be bound before the workspace.
+        let find = |needle: &str| plan.iter().position(|arg| arg == needle);
+        if let Some(home_index) = find(&home.to_string_lossy().to_string()) {
+            let is_ro_bind = plan.get(home_index.wrapping_sub(1)).is_some_and(|a| a == "--ro-bind");
+            if is_ro_bind {
+                let workspace_index = plan
+                    .windows(3)
+                    .position(|w| w[0] == "--bind" && w[2] == root.to_string_lossy())
+                    .expect("workspace bind present");
+                assert!(
+                    workspace_index > home_index,
+                    "the read-only home bind shadows the workspace"
+                );
+            }
+        }
     }
 }

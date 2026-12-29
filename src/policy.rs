@@ -175,12 +175,17 @@ impl Workspace {
         Ok(candidate)
     }
 
-    /// The device and inode of `path`, without following a final symlink.
-    /// `None` means the entry does not exist, which is expected for a create.
-    fn identity(path: &Path) -> Result<Option<(u64, u64)>> {
-        use std::os::unix::fs::MetadataExt;
+    /// A stable description of one directory entry, without following a final
+    /// symlink. `None` means the entry does not exist, which is expected for a
+    /// create.
+    ///
+    /// The inode pair alone is not an identity: ext4 reuses freed inode numbers
+    /// immediately, so deleting a file and creating a symlink in its place can
+    /// produce the same `(dev, ino)`. The file type, timestamps, and size are
+    /// part of the description so that substitution is visible.
+    fn identity(path: &Path) -> Result<Option<Identity>> {
         match std::fs::symlink_metadata(path) {
-            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+            Ok(metadata) => Ok(Some(Identity::of(&metadata))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
         }
@@ -194,38 +199,53 @@ impl Workspace {
     /// component with a symlink pointing outside the workspace. Call this after
     /// the approval and immediately before the operation: it re-checks that the
     /// path is still inside a root and that no entry along it changed.
-    pub fn verify_unchanged(&self, path: &Path, expected: Option<(u64, u64)>) -> Result<()> {
+    pub fn verify_unchanged(&self, path: &Path, expected: Option<Identity>) -> Result<()> {
         match Self::identity(path)? {
             Some(actual) if Some(actual) == expected => {}
-            Some(_) => bail!(
-                "{} changed after it was approved; refusing to continue",
-                path.display()
-            ),
+            Some(actual) => {
+                if actual.is_symlink {
+                    bail!(
+                        "{} is now a symlink; refusing to follow it after approval",
+                        path.display()
+                    );
+                }
+                bail!(
+                    "{} changed after it was approved; refusing to continue",
+                    path.display()
+                )
+            }
             None if expected.is_none() => {}
             None => bail!("{} disappeared after it was approved", path.display()),
         }
-        // The entry that will be written is a real file or directory now, so
-        // canonicalising it validates every component the write will traverse.
-        let parent = match path.parent() {
-            Some(parent) => parent,
-            None => path,
-        };
-        let real_parent = if parent.exists() {
-            parent
+        // The parent must resolve to itself: if it canonicalises to somewhere
+        // else, a component was swapped for a link. `exists()` would follow a
+        // dangling link, so use lstat via `identity`.
+        let parent = path.parent().unwrap_or(path);
+        if Self::identity(parent)?.is_some() {
+            let real_parent = parent
                 .canonicalize()
-                .with_context(|| format!("resolving {}", parent.display()))?
+                .with_context(|| format!("resolving {}", parent.display()))?;
+            if real_parent != parent {
+                bail!(
+                    "{} was redirected to {} after approval; refusing to continue",
+                    parent.display(),
+                    real_parent.display()
+                );
+            }
+            self.ensure_inside(&real_parent)?;
         } else {
             // The parent is created by the tool itself; validate the root side.
-            path.ancestors()
-                .find(|candidate| candidate.exists())
+            let existing = path
+                .ancestors()
+                .find(|candidate| Self::identity(candidate).ok().flatten().is_some())
                 .and_then(|existing| existing.canonicalize().ok())
-                .ok_or_else(|| anyhow::anyhow!("no existing ancestor for {}", path.display()))?
-        };
-        self.ensure_inside(&real_parent)?;
+                .ok_or_else(|| anyhow::anyhow!("no existing ancestor for {}", path.display()))?;
+            self.ensure_inside(&existing)?;
+        }
         self.ensure_inside(path)
     }
 
-    pub fn snapshot(&self, path: &Path) -> Result<Option<(u64, u64)>> {
+    pub fn snapshot(&self, path: &Path) -> Result<Option<Identity>> {
         Self::identity(path)
     }
 
@@ -256,6 +276,45 @@ fn normalise(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// A description of one directory entry, used to detect it changing while the
+/// user is being asked for approval.
+///
+/// Deliberately more than `(device, inode)`. ext4 hands a freed inode number to
+/// the next file created in that directory, so deleting a file and putting a
+/// symlink in its place can reproduce the inode pair exactly. The entry *type*
+/// is the field that catches that substitution, and the timestamps and size
+/// catch an in-place rewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+    pub is_symlink: bool,
+    pub is_dir: bool,
+}
+
+impl Identity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let file_type = metadata.file_type();
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            is_symlink: file_type.is_symlink(),
+            is_dir: file_type.is_dir(),
+        }
+    }
 }
 
 /// An operation a tool wants to perform, used to decide about approval.
@@ -512,7 +571,77 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("stolen"), &target).unwrap();
 
         let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("symlink") || text.contains("changed"), "{text}");
+    }
+
+    #[test]
+    fn a_symlink_is_refused_even_when_it_keeps_the_inode() {
+        // tmpfs does not reuse inode numbers, so the ext4 substitution cannot be
+        // reproduced here. What can be asserted is the property that makes the
+        // substitution detectable: a symlink never compares equal to a file,
+        // regardless of inode.
+        let workspace_dir = tempdir();
+        let outside = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+
+        let target = workspace_dir.join("notes.md");
+        std::fs::write(&target, "original").unwrap();
+        let resolved = workspace.resolve("notes.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+        assert!(before.is_some_and(|id| !id.is_symlink && !id.is_dir));
+
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(outside.join("stolen"), &target).unwrap();
+        let after = workspace.snapshot(&resolved).unwrap().unwrap();
+        assert!(after.is_symlink, "the replacement must be visible as a symlink");
+        assert_ne!(Some(after), before, "a symlink must never match a file");
+
+        let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn an_in_place_rewrite_is_detected() {
+        let workspace_dir = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+        let target = workspace_dir.join("notes.md");
+        std::fs::write(&target, "original").unwrap();
+        let resolved = workspace.resolve("notes.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+
+        // Same inode, different content: extent-based filesystems rewrite in
+        // place, so the size and timestamps are what catch this.
+        std::fs::write(&target, "a completely different payload").unwrap();
+        let after = workspace.snapshot(&resolved).unwrap();
+        assert_ne!(after, before, "an in-place rewrite must change the identity");
+
+        let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn a_redirected_parent_is_refused() {
+        let workspace_dir = tempdir();
+        let other = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+
+        let subdir = workspace_dir.join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let resolved = workspace.resolve("sub/new.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+        assert!(before.is_none());
+
+        // Replace the (empty) parent directory with a link out of the workspace.
+        std::fs::remove_dir(&subdir).unwrap();
+        std::os::unix::fs::symlink(&other, &subdir).unwrap();
+
+        let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("redirected") || text.contains("outside the workspace"),
+            "{text}"
+        );
     }
 
     #[test]
