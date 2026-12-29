@@ -389,6 +389,31 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
+        // Launch-time methods from newer clients. The vendored SDK predates
+        // `session/set_model`, and refusing it with Method-not-found aborts a
+        // launch that would otherwise work: Paseo calls it whenever a model is
+        // pinned in the UI. The harness chooses its model from its own config
+        // file, so the request is acknowledged and recorded, not obeyed.
+        // Everything else unknown still gets Method-not-found.
+        .on_receive_request(
+            async move |request: agent_client_protocol::UntypedMessage,
+                        responder: Responder<serde_json::Value>,
+                        _connection: ConnectionTo<Client>| {
+                const TOLERATED: [&str; 2] = ["session/set_model", "session/set_mode"];
+                if !TOLERATED.contains(&request.method.as_str()) {
+                    return responder.respond_with_error(
+                        agent_client_protocol::Error::method_not_found(),
+                    );
+                }
+                tracing::info!(
+                    method = %request.method,
+                    params = %request.params,
+                    "client set a model or mode; the harness uses its configured one"
+                );
+                responder.respond(serde_json::Value::Null)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_to(transport())
         .await
 }
