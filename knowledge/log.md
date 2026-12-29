@@ -30,3 +30,14 @@
   placeholder for the user to fill.* **Update**: Registered the harness in Paseo as two providers and made it
   tolerate `session/set_model` and `session/set_mode`, which newer clients send
   at launch.
+* **Create**: Added multi-backend model detection (`agent/models.rs`) in
+  `7003763`: `/models` probed on `[llm]` and every `[[backends]]` entry at
+  startup, merged into a `backend/model` catalog, advertised as a `model`
+  select in `session/new`'s `config_options`, and switchable per session with
+  `session/set_config_option`. Documented in
+  [agent](/modules/agent.md#model-selection), [acp](/modules/acp.md), and
+  [config](/modules/config.md#backends).
+* **Update**: Refreshed [state](/state.md): 116 unit + 5 integration tests,
+  `models=9` verified live through `paseo provider diagnostic`; the Paseo
+  providers' static `additionalModels` placeholders were removed because the
+  agent now advertises its own catalog.

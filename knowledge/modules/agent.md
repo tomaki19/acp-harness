@@ -13,6 +13,7 @@ timestamp: 2026-12-29T18:26:00Z
 |---|---|
 | `agent/mod.rs` | `Agent`, `run_turn`, `drive`, tool-call dispatch, subagents, peers, research |
 | `agent/context.rs` | `ConversationState`, token estimation, `maybe_compact`, `is_context_overflow` |
+| `agent/models.rs` | `ModelCatalog` — detection of every model the configured backends serve |
 | `agent/prompt.rs` | The system prompt, assembled per turn |
 | `agent/session.rs` | `SessionStore` — on-disk transcripts |
 
@@ -27,6 +28,7 @@ pub async fn run_turn(
     prompt: &str,
     sink: &dyn EventSink,
     cancel: &CancellationToken,
+    model: Option<&str>,
 ) -> Result<TurnResult>
 ```
 
@@ -35,6 +37,25 @@ then persists the session **whatever the outcome** — a failed or cancelled tur
 partial work is still the truth about that session.
 
 `drive` is shared by top-level turns and subagents so both behave identically.
+
+# Model selection
+
+Every turn runs against a `ModelBinding { client, llm, model }` resolved from a
+selection id `backend/model` via `Agent::binding(selection)`. The catalog is
+built once per process:
+
+- `ModelCatalog::configured_only` is the synchronous fallback: just the
+  `[llm]` model as `default/<model>`.
+- `Agent::with_detected_models(config)` (used by `acp::serve`) probes
+  `/models` on `default` and every `[[backends]]` entry concurrently, with a
+  5 s timeout per backend; a backend that cannot be reached contributes no
+  models. The configured default model is always present even when its
+  endpoint hides it.
+- An unknown selection never fails the turn — it falls back to the default.
+
+`ModelBinding` is self-contained and `Clone` (reqwest clients are `Arc`
+inside), so research branches and subagents take owned copies instead of
+borrowing the orchestrator.
 
 # The loop
 

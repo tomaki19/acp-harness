@@ -11,16 +11,19 @@ timestamp: 2026-12-29T19:45:00Z
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest commit | `c8b9cf7` — "Fix the remaining review findings" |
-| Before that | `e8f89c9` (six blocking review findings), `5fd3958` (gap-closing pass + knowledge base), `f734aa2`, `12e07e8` |
+| Latest commit | `7003763` — "Detect models from all configured backends and expose them over ACP" |
+| Before that | `c27cb2e` (tolerate `session/set_model`), `28b287f`, `23c0c7a` (packaging), `e8f89c9`/`c8b9cf7` (review fixes) |
 | Uncommitted | nothing except a pre-existing, unrelated `.ignore` from the `graft` tooling |
-| Tests | 111 unit + 4 integration, 0 failing |
-| Clippy | one pre-existing warning (`src/llm/client.rs:120`, field reassignment) |
-| Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back |
+| Tests | 116 unit + 5 integration, 0 failing |
+| Clippy | three pre-existing warnings (8-arg `execute_call`, complex `Pin` type, field reassignment in `llm/client.rs`) |
+| Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
 The eight agent shapes were implemented in `f734aa2`; see
 [eight shapes coverage](/shapes.md). The gap-closing pass is `5fd3958`. The
 review findings — 18 of them — were all addressed in `e8f89c9` and `c8b9cf7`.
+Model detection across backends, advertised to clients as a session config
+option, is `7003763`; see [agent module](/modules/agent.md#model-selection) and
+[config module](/modules/config.md#backends).
 
 # What the review changed
 

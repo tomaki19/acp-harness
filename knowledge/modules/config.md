@@ -38,6 +38,24 @@ value. `temperature` is `None` by default for exactly this reason.
 | `max_retries` | 3 | Retries only before any output was emitted |
 | `extra_headers` | empty | Gateways that need routing hints |
 
+# `[[backends]]`
+
+An optional TOML array of extra OpenAI-protocol endpoints, each contributing its
+models to the catalog as `name/model`. Request-shape keys left unset are
+inherited from `[llm]` (`BackendConfig::resolve`); timeouts, retries, and headers
+always come from `[llm]`. `[llm]` itself is always the backend named `default`.
+
+| Key | Default | Why |
+|---|---|---|
+| `name` | *(required)* | Key in `backend/model` ids; must be unique and must not be `default` |
+| `base_url` | *(required)* | Same shape as `[llm].base_url`, including the API prefix |
+| `model` | inherits `[llm].model` | Model for this backend when it is probed or selected |
+| `api_key` | inherits | Sent as a bearer token when present |
+| `temperature`, `max_tokens`, `max_tokens_field`, `echo_reasoning` | inherit | Per-endpoint request shape |
+
+A backend that cannot be reached at startup is skipped with a warning; the
+harness still starts with the models it could detect.
+
 # `limits`
 
 | Key | Default | Why |
