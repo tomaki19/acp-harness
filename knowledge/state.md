@@ -11,18 +11,18 @@ timestamp: 2026-12-29T19:45:00Z
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest commit | `7003763` — "Detect models from all configured backends and expose them over ACP" |
-| Before that | `c27cb2e` (tolerate `session/set_model`), `28b287f`, `23c0c7a` (packaging), `e8f89c9`/`c8b9cf7` (review fixes) |
+| Latest commit | `ad8964b` — "Detect models from all configured backends and expose them over ACP" |
+| Before that | `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
 | Uncommitted | nothing except a pre-existing, unrelated `.ignore` from the `graft` tooling |
 | Tests | 116 unit + 5 integration, 0 failing |
 | Clippy | three pre-existing warnings (8-arg `execute_call`, complex `Pin` type, field reassignment in `llm/client.rs`) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
-The eight agent shapes were implemented in `f734aa2`; see
-[eight shapes coverage](/shapes.md). The gap-closing pass is `5fd3958`. The
-review findings — 18 of them — were all addressed in `e8f89c9` and `c8b9cf7`.
+The eight agent shapes were implemented in `a6a4e1a`; see
+[eight shapes coverage](/shapes.md). The gap-closing pass is `70f8e89`. The
+review findings — 18 of them — were all addressed in `e823033` and `ea751cc`.
 Model detection across backends, advertised to clients as a session config
-option, is `7003763`; see [agent module](/modules/agent.md#model-selection) and
+option, is `ad8964b`; see [agent module](/modules/agent.md#model-selection) and
 [config module](/modules/config.md#backends).
 
 # What the review changed
@@ -70,7 +70,7 @@ the binary with its own `--config`. `paseo provider diagnostic acp-harness`
 reports Ready. A launch through Paseo exposed that Paseo pins a model by
 sending `session/set_model`, which the vendored ACP SDK predates; the harness
 now acknowledges that and `session/set_mode` instead of failing the launch
-(commit `c27cb2e`). The model id chosen in the Paseo UI is recorded but not
+(commit `66a3b50`). The model id chosen in the Paseo UI is recorded but not
 obeyed — the harness's model comes from its config file.
 
 Verified: `--check` passes against Lemonade (streaming and tool calling), the

@@ -12,7 +12,7 @@
 * **Update**: Strengthened the path-containment and compaction rules in
   [invariants](/invariants.md) after the review showed the original wording
   allowed the failures it was meant to prevent.
-* **Update**: Fixed all 18 findings in `e8f89c9` and `c8b9cf7`, each with a test
+* **Update**: Fixed all 18 findings in `e823033` and `ea751cc`, each with a test
   that fails without the fix, and marked the record resolved.
 * **Update**: Recorded the two environment traps that let real bugs survive a
   green suite — tests run on tmpfs, and this checkout is not under `$HOME` — in
@@ -31,7 +31,7 @@
   tolerate `session/set_model` and `session/set_mode`, which newer clients send
   at launch.
 * **Create**: Added multi-backend model detection (`agent/models.rs`) in
-  `7003763`: `/models` probed on `[llm]` and every `[[backends]]` entry at
+  `ad8964b`: `/models` probed on `[llm]` and every `[[backends]]` entry at
   startup, merged into a `backend/model` catalog, advertised as a `model`
   select in `session/new`'s `config_options`, and switchable per session with
   `session/set_config_option`. Documented in
