@@ -274,6 +274,10 @@ python3 scripts/acp_smoke.py   # full ACP round trip against a live endpoint
 scripts/package.sh             # release build + installable .tar.gz in dist/
 ```
 
+## License
+
+[MIT](LICENSE)
+
 [acp]: https://agentclientprotocol.com
 [paseo]: https://paseo.sh
 [bwrap]: https://github.com/containers/bubblewrap

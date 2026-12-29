@@ -3,7 +3,7 @@ name = "acp-harness"
 version = "0.1.0"
 edition = "2024"
 description = "A local, sandboxed AI agent harness speaking the Agent Client Protocol"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [[bin]]
 name = "acp-harness"

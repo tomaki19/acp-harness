@@ -3,7 +3,7 @@
 #
 # Produces dist/acp-harness-v<version>-<target>.tar.gz containing:
 #   acp-harness/           the binary, an install script, the example config,
-#                          and the project README
+#                          the project README, and the LICENSE
 #
 # The package is verified before the script reports success: it is extracted
 # to a temporary prefix, installed there, and the installed binary must run.
@@ -43,6 +43,7 @@ mkdir -p "$PKG_DIR"
 echo "==> staging $PACKAGE"
 install -m 0755 "$BINARY" "$PKG_DIR/acp-harness"
 cp README.md "$PKG_DIR/README.md"
+cp LICENSE "$PKG_DIR/LICENSE"
 
 # The example config comes from the binary itself, so the package can never
 # drift from what --init-config would write.
