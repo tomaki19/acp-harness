@@ -1,6 +1,7 @@
 //! The agent loop: model turn, tool execution, context upkeep.
 
 pub mod context;
+pub mod models;
 pub mod prompt;
 pub mod session;
 
@@ -10,11 +11,12 @@ use anyhow::Result;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, LlmConfig};
 use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit};
 use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
 use self::context::{Compaction, ConversationState, maybe_compact};
+use self::models::ModelCatalog;
 
 /// How many tokens the summariser may use when the configuration does not say.
 ///
@@ -103,14 +105,77 @@ pub struct TurnResult {
 }
 
 pub struct Agent {
-    llm: LlmClient,
     config: Arc<Config>,
+    /// Models this build can drive, detected from the configured backends.
+    /// Detection is async, so `new` ships the configured model only and
+    /// [`Agent::with_detected_models`] fills the rest.
+    catalog: ModelCatalog,
+}
+
+/// Everything needed to drive one turn against one backend. Self-contained so
+/// a research branch can take a copy without borrowing the orchestrator.
+#[derive(Clone)]
+pub struct ModelBinding {
+    pub client: LlmClient,
+    /// The backend's request shape (base URL, key, field names, timeouts).
+    pub llm: LlmConfig,
+    /// The model id sent to the API.
+    pub model: String,
 }
 
 impl Agent {
     pub fn new(config: Arc<Config>) -> Result<Self> {
-        let llm = LlmClient::new(&config.llm)?;
-        Ok(Self { llm, config })
+        let catalog = ModelCatalog::configured_only(&config);
+        Ok(Self { config, catalog })
+    }
+
+    /// Builds the agent with models detected from every configured backend.
+    /// A backend that cannot be reached is skipped, never fatal.
+    pub async fn with_detected_models(config: Arc<Config>) -> Self {
+        let catalog = models::detect(&config).await;
+        Self { config, catalog }
+    }
+
+    pub fn catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
+    /// Resolves a session's selection (`backend/model`) to a concrete binding.
+    ///
+    /// Unknown or missing selections fall back to the configured default
+    /// rather than failing the turn: a stale client view must not break an
+    /// otherwise working session.
+    pub fn binding(&self, selection: Option<&str>) -> ModelBinding {
+        let selected = selection.unwrap_or(&self.catalog.default_value_id);
+        let entry = self.catalog.find(selected);
+        let (backend, model) = match entry {
+            Some(entry) => (entry.backend.as_str(), entry.model.as_str()),
+            // Not a known selection: treat it as `default/<the string>` only
+            // when it carries no backend prefix; otherwise fall back fully.
+            None => match selected.split_once('/') {
+                Some(("default", model)) => ("default", model),
+                _ => ("default", self.config.llm.model.as_str()),
+            },
+        };
+        let llm = if backend == "default" {
+            self.config.llm.clone()
+        } else {
+            self.config
+                .backends
+                .iter()
+                .find(|b| b.name == backend)
+                .map(|b| b.resolve(&self.config.llm))
+                .unwrap_or_else(|| self.config.llm.clone())
+        };
+        match LlmClient::new(&llm) {
+            Ok(client) => ModelBinding { client, llm, model: model.to_string() },
+            Err(error) => {
+                tracing::warn!(%error, backend, "backend client unavailable; using the default");
+                let llm = self.config.llm.clone();
+                let client = LlmClient::new(&llm).expect("default backend must be valid");
+                ModelBinding { client, llm, model: self.config.llm.model.clone() }
+            }
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -119,6 +184,7 @@ impl Agent {
 
     /// Adds a user prompt and runs the loop until the model stops asking for
     /// tools, the budget is exhausted, or the caller cancels.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &self,
         state: &mut ConversationState,
@@ -127,10 +193,12 @@ impl Agent {
         prompt: &str,
         sink: &dyn EventSink,
         cancel: &CancellationToken,
+        model: Option<&str>,
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
-        let result = self.drive(state, registry, approver, sink, cancel).await;
+        let binding = self.binding(model);
+        let result = self.drive(state, registry, approver, sink, cancel, &binding).await;
 
         // Persist whatever happened, including a failed or cancelled turn: the
         // partial work is still the truth about this session.
@@ -152,8 +220,9 @@ impl Agent {
         approver: Arc<dyn Approver>,
         sink: &'a dyn EventSink,
         cancel: &'a CancellationToken,
+        binding: &'a ModelBinding,
     ) -> DriveFuture<'a> {
-        Box::pin(self.drive_inner(state, registry, approver, sink, cancel))
+        Box::pin(self.drive_inner(state, registry, approver, sink, cancel, binding))
     }
 
     async fn drive_inner(
@@ -163,6 +232,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         sink: &dyn EventSink,
         cancel: &CancellationToken,
+        binding: &ModelBinding,
     ) -> Result<TurnResult> {
         let limits = &self.config.limits;
         let mut iterations = 0usize;
@@ -208,15 +278,15 @@ impl Agent {
             // this endpoint's token-limit field, or servers that reject
             // `max_tokens` would silently fall back to the mechanical digest.
             let summariser = context::SummariserSettings {
-                max_tokens_field: self.config.llm.max_tokens_field.as_str(),
-                max_tokens: self.config.llm.max_tokens.unwrap_or(SUMMARISER_MAX_TOKENS),
-                temperature: self.config.llm.temperature,
+                max_tokens_field: binding.llm.max_tokens_field.as_str(),
+                max_tokens: binding.llm.max_tokens.unwrap_or(SUMMARISER_MAX_TOKENS),
+                temperature: binding.llm.temperature,
             };
             match maybe_compact(
                 state,
                 limits,
-                &self.llm,
-                &self.config.llm.model,
+                &binding.client,
+                &binding.model,
                 overhead,
                 summariser,
                 cancel,
@@ -234,14 +304,14 @@ impl Agent {
                 }
             }
 
-            let request = self.build_request(state, registry, tools);
+            let request = self.build_request(binding, state, registry, tools);
 
             // The client has already seen these deltas. A retry after this point
             // would replay them, so overflow recovery is only safe while nothing
             // was emitted.
             let mut emitted = false;
-            let mut streamed = self
-                .llm
+            let mut streamed = binding
+                .client
                 .stream(&request, cancel, &mut |event| {
                     emitted = true;
                     match event {
@@ -279,8 +349,8 @@ impl Agent {
                 match maybe_compact(
                     state,
                     &harder,
-                    &self.llm,
-                    &self.config.llm.model,
+                    &binding.client,
+                    &binding.model,
                     overhead,
                     summariser,
                     cancel,
@@ -289,9 +359,9 @@ impl Agent {
                 {
                     Ok(Compaction::Compacted { dropped, summary_len }) => {
                         sink.compacted(dropped, summary_len);
-                        let retry = self.build_request(state, registry, registry.definitions());
-                        streamed = self
-                            .llm
+                        let retry = self.build_request(binding, state, registry, registry.definitions());
+                        streamed = binding
+                            .client
                             .stream(&retry, cancel, &mut |event| match event {
                                 LlmEvent::Text(delta) => sink.text(&delta),
                                 LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
@@ -339,7 +409,7 @@ impl Agent {
             // Terminators that mean the answer is cut short, not complete.
             match turn.finish_reason.as_deref() {
                 Some("length") => {
-                    state.push(turn.into_message_with(self.config.llm.echo_reasoning));
+                    state.push(turn.into_message_with(binding.llm.echo_reasoning));
                     sink.text("\n[stopping: the model hit its output token limit]\n");
                     return Ok(TurnResult {
                         stop_reason: StopReason::MaxTokens,
@@ -348,7 +418,7 @@ impl Agent {
                     });
                 }
                 Some("content_filter") => {
-                    state.push(turn.into_message_with(self.config.llm.echo_reasoning));
+                    state.push(turn.into_message_with(binding.llm.echo_reasoning));
                     sink.text("\n[stopping: the response was filtered by the provider]\n");
                     return Ok(TurnResult {
                         stop_reason: StopReason::Refusal,
@@ -361,7 +431,7 @@ impl Agent {
 
             let calls = turn.tool_calls.clone();
             let has_text = !turn.content.trim().is_empty();
-            state.push(turn.into_message_with(self.config.llm.echo_reasoning));
+            state.push(turn.into_message_with(binding.llm.echo_reasoning));
 
             if calls.is_empty() {
                 if !has_text {
@@ -390,7 +460,7 @@ impl Agent {
                 sink.tool_started(&view);
 
                 let outcome = self
-                    .execute_call(call, state, registry, approver.clone(), cancel, sink)
+                    .execute_call(call, state, registry, approver.clone(), cancel, sink, binding)
                     .await;
                 sink.tool_finished(&view, &outcome);
 
@@ -413,6 +483,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
         sink: &dyn EventSink,
+        binding: &ModelBinding,
     ) -> ToolOutcome {
         let raw_args = call.function.arguments.trim();
         let args: Value = if raw_args.is_empty() {
@@ -439,7 +510,7 @@ impl Agent {
                 ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
             }
             "delegate" => self.delegate_to_peer(&args, approver.clone(), cancel).await,
-            "research" => self.fan_out(&args, registry, approver.clone(), cancel).await,
+            "research" => self.fan_out(&args, registry, approver.clone(), cancel, binding).await,
             "task" => {
                 let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                     return ToolOutcome::err("missing required argument: prompt");
@@ -450,7 +521,7 @@ impl Agent {
                         self.config.limits.subagent_depth
                     ));
                 }
-                match self.spawn_subagent(prompt, registry, approver, cancel).await {
+                match self.spawn_subagent(prompt, registry, approver, cancel, binding).await {
                     // A subagent that ran out of budget or was cancelled did
                     // NOT finish. Reporting its partial text as a plain result
                     // is how a harness ends up with fabricated success, so the
@@ -478,6 +549,7 @@ impl Agent {
         registry: &'a ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &'a CancellationToken,
+        binding: &'a ModelBinding,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(String, StopReason)>> + Send + 'a>,
     > {
@@ -493,7 +565,7 @@ impl Agent {
             sub_state.push(Message::user(brief));
 
             let result = self
-                .drive(&mut sub_state, &sub_registry, approver, &NullSink, cancel)
+                .drive(&mut sub_state, &sub_registry, approver, &NullSink, cancel, binding)
                 .await?;
             Ok((result.text, result.stop_reason))
         })
@@ -502,21 +574,21 @@ impl Agent {
     /// Builds the request sent to the model.
     fn build_request(
         &self,
+        binding: &ModelBinding,
         state: &ConversationState,
         registry: &ToolRegistry,
         tools: Vec<crate::llm::ToolDefinition>,
     ) -> ChatRequest {
         ChatRequest {
-            model: self.config.llm.model.clone(),
+            model: binding.model.clone(),
             messages: self.assemble(state, registry),
             tools,
             stream: true,
-            temperature: self.config.llm.temperature,
-            token_limit: self
-                .config
+            temperature: binding.llm.temperature,
+            token_limit: binding
                 .llm
                 .max_tokens
-                .map(|tokens| TokenLimit::named(&self.config.llm.max_tokens_field, tokens)),
+                .map(|tokens| TokenLimit::named(&binding.llm.max_tokens_field, tokens)),
         }
     }
 
@@ -584,6 +656,7 @@ impl Agent {
         registry: &ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
+        binding: &ModelBinding,
     ) -> ToolOutcome {
         let Some(questions) = args.get("questions").and_then(Value::as_array) else {
             return ToolOutcome::err("missing required argument: questions (array of strings)");
@@ -603,6 +676,8 @@ impl Agent {
         let dropped = questions.len().saturating_sub(limit);
         questions.truncate(limit);
 
+        // The tasks spawned below need 'static, so each task takes its own
+        // clone of the binding.
         let concurrency = self.config.research.concurrency.clamp(1, limit);
         let excerpt = self.config.research.branch_excerpt_chars;
         let branch_timeout = std::time::Duration::from_secs(
@@ -629,6 +704,9 @@ impl Agent {
                 }
             };
             let cancel = cancel.clone();
+            // Branches run on the model the session selected; each task takes
+            // an owned copy.
+            let binding = binding.clone();
 
             tasks.push(tokio::spawn(async move {
                 let _permit = match gate.acquire_owned().await {
@@ -638,11 +716,9 @@ impl Agent {
                 let mut state = ConversationState::new();
                 state.push(Message::user(brief));
 
-                // Each branch builds its own driver from the same config, so
-                // branches never share mutable state.
                 let outcome = tokio::time::timeout(
                     branch_timeout,
-                    run_branch(&sub_registry, approver, &mut state, &cancel),
+                    run_branch(&sub_registry, approver, &mut state, &cancel, binding),
                 )
                 .await;
                 let result = match outcome {
@@ -747,9 +823,10 @@ async fn run_branch(
     approver: Arc<dyn Approver>,
     state: &mut ConversationState,
     cancel: &CancellationToken,
+    binding: ModelBinding,
 ) -> Result<String> {
     let agent = Agent::new(Arc::new(registry.config().clone()))?;
-    let result = agent.drive(state, registry, approver, &NullSink, cancel).await?;
+    let result = agent.drive(state, registry, approver, &NullSink, cancel, &binding).await?;
     Ok(result.text)
 }
 

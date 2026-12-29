@@ -202,3 +202,122 @@ fn bwrap_available() -> bool {
         .status()
         .is_ok()
 }
+
+/// Models from every configured backend are advertised on `session/new`, and
+/// `session/set_config_option` actually moves the chat traffic to the chosen
+/// backend's model.
+#[test]
+fn session_advertises_detected_models_and_switching_moves_the_traffic() {
+    let mock = MockOpenAi::start_with_models(
+        vec![StreamStep::Text("hello from default".into())],
+        vec![],
+        vec!["mock-model".into(), "other-model".into()],
+    );
+    let remote = MockOpenAi::start_with_models(
+        vec![StreamStep::Text("hello from remote".into())],
+        vec![],
+        vec!["remote-model".into()],
+    );
+    let ws = workspace("model-detection");
+    let config_toml = format!(
+        r#"[llm]
+base_url = "{base}"
+model = "mock-model"
+
+[[backends]]
+name = "second"
+base_url = "{remote}"
+model = "remote-model"
+
+[limits]
+max_iterations = 5
+
+[console]
+approval = "on_write_or_execute"
+
+[browser]
+enabled = false
+"#,
+        base = mock.base_url(),
+        remote = remote.base_url(),
+    );
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_toml);
+
+    // initialize + session/new, keeping the response to inspect configOptions.
+    let id = harness.request(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } },
+            "clientInfo": { "name": "integration-test", "version": "0.1.0" },
+        }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert!(response.get("result").is_some(), "initialize failed: {response}");
+
+    let id = harness.request(
+        "session/new",
+        serde_json::json!({ "cwd": ws.path(), "mcpServers": [] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    let session = response
+        .pointer("/result/sessionId")
+        .and_then(serde_json::Value::as_str)
+        .expect("sessionId in session/new response")
+        .to_string();
+
+    // The advertised model option lists every detected model, default first
+    // selection on the configured model.
+    let option = &response["result"]["configOptions"][0];
+    assert_eq!(option["id"], "model", "option: {option}");
+    assert_eq!(option["currentValue"], "default/mock-model", "option: {option}");
+    let values: Vec<&str> = option["options"]
+        .as_array()
+        .expect("select values")
+        .iter()
+        .filter_map(|v| v["value"].as_str())
+        .collect();
+    assert!(values.contains(&"default/mock-model"), "values: {values:?}");
+    assert!(values.contains(&"default/other-model"), "values: {values:?}");
+    assert!(values.contains(&"second/remote-model"), "values: {values:?}");
+
+    // Switch to the second backend's model.
+    let id = harness.request(
+        "session/set_config_option",
+        serde_json::json!({
+            "sessionId": session,
+            "configId": "model",
+            "value": "second/remote-model",
+        }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert_eq!(
+        response["result"]["configOptions"][0]["currentValue"],
+        "second/remote-model",
+        "switch response: {response}"
+    );
+
+    // The next prompt runs on the switched model: the remote mock receives it.
+    let id = harness.request(
+        "session/prompt",
+        serde_json::json!({
+            "sessionId": session,
+            "prompt": [{ "type": "text", "text": "say hi" }],
+        }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(120));
+    assert_eq!(
+        response.pointer("/result/stopReason").and_then(serde_json::Value::as_str),
+        Some("end_turn"),
+        "prompt response: {response}"
+    );
+    let bodies = remote.bodies();
+    assert!(
+        bodies.iter().any(|body| body["model"] == "remote-model"),
+        "remote mock never saw the switched model; bodies: {bodies:?}"
+    );
+    assert!(
+        !mock.bodies().iter().any(|body| body["model"] == "mock-model" && body["stream"] == true),
+        "the default mock should not have served the prompt after the switch"
+    );
+}

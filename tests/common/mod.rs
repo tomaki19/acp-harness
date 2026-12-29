@@ -37,34 +37,48 @@ pub enum JsonStep {
 pub struct MockOpenAi {
     pub addr: String,
     pub requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    _models: Arc<Mutex<Vec<String>>>,
     _keep: std::thread::JoinHandle<()>,
 }
 
 impl MockOpenAi {
     /// Starts a server on an ephemeral port, bound to loopback.
     pub fn start(stream: Vec<StreamStep>, json: Vec<JsonStep>) -> Self {
+        Self::start_with_models(stream, json, Vec::new())
+    }
+
+    /// Like [`start`], but the endpoint also answers `GET /models` with the
+    /// given model ids, which drives the harness's model detection.
+    pub fn start_with_models(
+        stream: Vec<StreamStep>,
+        json: Vec<JsonStep>,
+        models: Vec<String>,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
         let addr = listener.local_addr().expect("local addr").to_string();
         let stream_script = Arc::new(Mutex::new(VecDeque::from(stream)));
         let json_script = Arc::new(Mutex::new(VecDeque::from(json)));
+        let models_script = Arc::new(Mutex::new(models));
         let requests = Arc::new(Mutex::new(Vec::new()));
 
         let thread_stream = stream_script.clone();
         let thread_json = json_script.clone();
+        let thread_models = models_script.clone();
         let thread_requests = requests.clone();
         let keep = std::thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { break };
                 let stream = thread_stream.clone();
                 let json = thread_json.clone();
+                let models = thread_models.clone();
                 let requests = thread_requests.clone();
                 std::thread::spawn(move || {
-                    serve_connection(socket, stream, json, requests);
+                    serve_connection(socket, stream, json, models, requests);
                 });
             }
         });
 
-        Self { addr, requests, _keep: keep }
+        Self { addr, requests, _models: models_script, _keep: keep }
     }
 
     pub fn base_url(&self) -> String {
@@ -85,9 +99,30 @@ fn serve_connection(
     mut socket: std::net::TcpStream,
     stream_script: Arc<Mutex<VecDeque<StreamStep>>>,
     json_script: Arc<Mutex<VecDeque<JsonStep>>>,
+    models_script: Arc<Mutex<Vec<String>>>,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
-    let Some((_head, body)) = read_request(&mut socket) else { return };
+    let Some((head, body)) = read_request(&mut socket) else { return };
+
+    // Model detection probes: `GET <base>/models`, no body.
+    if head.starts_with("GET") {
+        let models = models_script.lock().unwrap().clone();
+        let payload = serde_json::json!({
+            "data": models.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>(),
+        })
+        .to_string()
+        .into_bytes();
+        let head_out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = socket.write_all(head_out.as_bytes());
+        let _ = socket.write_all(&payload);
+        let _ = socket.flush();
+        return;
+    }
+
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else { return };
     requests.lock().unwrap().push(parsed.clone());
     let streaming = parsed.get("stream").and_then(serde_json::Value::as_bool).unwrap_or(false);

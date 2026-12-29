@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk,
+    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId,
     NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallId,
+    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigOptionValue, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallContent, ToolCallId,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus,
 };
 use agent_client_protocol::v1::Responder;
@@ -30,6 +33,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::context::ConversationState;
+use crate::agent::models::ModelCatalog;
 use crate::agent::{Agent as HarnessAgent, EventSink, StopReason as HarnessStop, ToolCallView, ToolCategory};
 use crate::config::Config;
 use crate::policy::Workspace;
@@ -49,6 +53,9 @@ struct Session {
     cancel: StdMutex<CancellationToken>,
     /// Approval signatures the user allowed "always" for this session.
     always_allowed: Arc<StdMutex<HashSet<String>>>,
+    /// The selected model as a `backend/model` catalog id, shared with the
+    /// request handlers and the prompt task.
+    selected_model: Arc<StdMutex<String>>,
 }
 
 /// Cross-session server state.
@@ -289,15 +296,9 @@ impl Approver for AcpApprover {
 /// Runs the ACP agent over stdio until the client disconnects.
 pub async fn serve(config: Config) -> AcpResult<()> {
     let config = Arc::new(config);
-    let agent = Arc::new(
-        HarnessAgent::new(config.clone())
-            .map_err(|e| {
-                agent_client_protocol::Error::new(
-                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
-                    e.to_string(),
-                )
-            })?,
-    );
+    // Detection probes every configured backend once; an unreachable one is
+    // skipped with a warning, never fatal.
+    let agent = Arc::new(HarnessAgent::with_detected_models(config.clone()).await);
     let server = Arc::new(Server {
         config: config.clone(),
         agent: agent.clone(),
@@ -307,6 +308,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
     let init_server = server.clone();
     let new_server = server.clone();
     let prompt_server = server.clone();
+    let config_server = server.clone();
     let cancel_server = server.clone();
     let load_server = server.clone();
 
@@ -350,11 +352,21 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                 match create_session(&new_server, &request) {
                     Ok(session) => {
                         let id = session.id.clone();
+                        let selected = match session.selected_model.lock() {
+                            Ok(selected) => selected.clone(),
+                            Err(_) => new_server.agent.catalog().default_value_id.clone(),
+                        };
+                        let options = vec![model_config_option(new_server.agent.catalog(), &selected)];
                         if let Err(error) = new_server.insert(session) {
                             return responder.respond_with_internal_error(error);
                         }
-                        tracing::info!(session = %id.0, cwd = %request.cwd.display(), "session created");
-                        responder.respond(NewSessionResponse::new(id))
+                        tracing::info!(
+                            session = %id.0,
+                            cwd = %request.cwd.display(),
+                            models = new_server.agent.catalog().entries.len(),
+                            "session created"
+                        );
+                        responder.respond(NewSessionResponse::new(id).config_options(options))
                     }
                     Err(error) => responder.respond_with_internal_error(error),
                 }
@@ -377,6 +389,56 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest,
+                        responder: Responder<SetSessionConfigOptionResponse>,
+                        connection: ConnectionTo<Client>| {
+                let Some(session) = config_server.session(&request.session_id) else {
+                    return responder.respond_with_internal_error(format!(
+                        "unknown session {}",
+                        request.session_id.0
+                    ));
+                };
+                if request.config_id.0.as_ref() == "model"
+                    && let SessionConfigOptionValue::ValueId { value } = &request.value
+                {
+                    let value_id = value.0.to_string();
+                    if config_server.agent.catalog().find(&value_id).is_some() {
+                        match session.selected_model.lock() {
+                            Ok(mut selected) => *selected = value_id.clone(),
+                            Err(_) => {
+                                return responder.respond_with_internal_error(
+                                    "session model selection poisoned",
+                                );
+                            }
+                        }
+                        tracing::info!(session = %session.id.0, %value_id, "model selected");
+                    } else {
+                        tracing::warn!(
+                            session = %session.id.0,
+                            value = %value_id,
+                            "client chose an unknown model; keeping the current one"
+                        );
+                    }
+                }
+                let selected = match session.selected_model.lock() {
+                    Ok(selected) => selected.clone(),
+                    Err(_) => config_server.agent.catalog().default_value_id.clone(),
+                };
+                let options = vec![model_config_option(config_server.agent.catalog(), &selected)];
+                // Echo the new state as a notification too, for clients that
+                // do not read the response payload.
+                let notification = SessionNotification::new(
+                    session.id.clone(),
+                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options.clone())),
+                );
+                if let Err(error) = connection.send_notification(notification) {
+                    tracing::warn!(%error, "failed to send config option update");
+                }
+                responder.respond(SetSessionConfigOptionResponse::new(options))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .on_receive_notification(
             async move |notification: CancelNotification, _connection: ConnectionTo<Client>| {
                 if let Some(session) = cancel_server.session(&notification.session_id) {
@@ -389,11 +451,11 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        // Launch-time methods from newer clients. The vendored SDK predates
-        // `session/set_model`, and refusing it with Method-not-found aborts a
-        // launch that would otherwise work: Paseo calls it whenever a model is
-        // pinned in the UI. The harness chooses its model from its own config
-        // file, so the request is acknowledged and recorded, not obeyed.
+        // Legacy model/mode setters from clients predating
+        // `session/set_config_option` (the SDK's typed request handles that
+        // one above). `session/set_model` would otherwise abort a launch that
+        // would otherwise work: Paseo calls it whenever a model is pinned in
+        // the UI. The requests are acknowledged and recorded, not obeyed.
         // Everything else unknown still gets Method-not-found.
         .on_receive_request(
             async move |request: agent_client_protocol::UntypedMessage,
@@ -440,7 +502,30 @@ fn create_session(server: &Server, request: &NewSessionRequest) -> Result<Arc<Se
         state: Mutex::new(ConversationState::new()),
         cancel: StdMutex::new(CancellationToken::new()),
         always_allowed: Arc::new(StdMutex::new(HashSet::new())),
+        selected_model: Arc::new(StdMutex::new(
+            server.agent.catalog().default_value_id.clone(),
+        )),
     }))
+}
+
+/// Builds the `model` select option advertised to the client.
+fn model_config_option(catalog: &ModelCatalog, selected: &str) -> SessionConfigOption {
+    let options: Vec<SessionConfigSelectOption> = catalog
+        .entries
+        .iter()
+        .map(|entry| {
+            SessionConfigSelectOption::new(entry.value_id.clone(), entry.label.clone())
+                .description(format!("backend: {}", entry.backend))
+        })
+        .collect();
+    SessionConfigOption::select(
+        "model",
+        "Model",
+        selected.to_string(),
+        SessionConfigSelectOptions::Ungrouped(options),
+    )
+    .category(SessionConfigOptionCategory::Model)
+    .description("Model served by the harness's configured backends")
 }
 
 /// Handles `session/prompt`.
@@ -507,6 +592,10 @@ fn handle_prompt(
     };
 
     let sink = AcpSink::new(connection.clone(), session.id.clone());
+    let selected = match session.selected_model.lock() {
+        Ok(selected) => Some(selected.clone()),
+        Err(_) => None,
+    };
     let server = server.clone();
 
     connection.spawn(async move {
@@ -519,6 +608,7 @@ fn handle_prompt(
                 &prompt,
                 &sink,
                 &cancel,
+                selected.as_deref(),
             )
             .await;
         // Release the slot only once the turn is over.
@@ -628,6 +718,9 @@ fn handle_load_session(
             state: Mutex::new(state),
             cancel: StdMutex::new(CancellationToken::new()),
             always_allowed: Arc::new(StdMutex::new(HashSet::new())),
+            selected_model: Arc::new(StdMutex::new(
+                server.agent.catalog().default_value_id.clone(),
+            )),
         });
         if let Err(error) = server.insert(session) {
             responder.respond_with_internal_error(error)?;

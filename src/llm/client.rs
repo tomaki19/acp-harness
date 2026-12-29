@@ -21,6 +21,8 @@ pub enum LlmEvent {
     Reasoning(String),
 }
 
+/// Cheap to clone: the HTTP client is an `Arc` internally.
+#[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     config: LlmConfig,

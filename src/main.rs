@@ -124,6 +124,15 @@ async fn check_endpoint(config: Config) -> ExitCode {
         "api key:  {}",
         if config.llm.api_key.is_some() { "configured" } else { "none" }
     );
+    for backend in &config.backends {
+        println!(
+            "backend:  {} at {} (model {}, api key {})",
+            backend.name,
+            backend.base_url,
+            backend.model.clone().unwrap_or_else(|| "<inherits [llm]>".into()),
+            if backend.api_key.is_some() { "configured" } else { "none" }
+        );
+    }
 
     let client = match LlmClient::new(&config.llm) {
         Ok(client) => client,

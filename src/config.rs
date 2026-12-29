@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub llm: LlmConfig,
+    /// Additional OpenAI-protocol endpoints models are detected from. The
+    /// `[llm]` endpoint is always present as the backend named `default`;
+    /// models from every backend are merged into one selectable list.
+    #[serde(default)]
+    pub backends: Vec<BackendConfig>,
     pub session: SessionConfig,
     pub delegate: DelegateConfig,
     pub research: ResearchConfig,
@@ -18,6 +23,47 @@ pub struct Config {
     pub console: ConsoleConfig,
     pub browser: BrowserConfig,
     pub workspace: WorkspaceConfig,
+}
+
+/// One additional backend models are detected from.
+///
+/// Request-shape settings left unset are inherited from `[llm]`, so a backend
+/// that behaves like the default endpoint needs only a name and a base URL.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackendConfig {
+    /// Key used in model ids, as `name/model`. Must be unique and must not be
+    /// `default`.
+    pub name: String,
+    /// OpenAI-protocol base URL, including the API prefix.
+    pub base_url: String,
+    pub api_key: Option<String>,
+    /// Model used when this backend is selected with no explicit model.
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub max_tokens_field: Option<String>,
+    pub echo_reasoning: Option<bool>,
+}
+
+impl BackendConfig {
+    /// The request shape for this backend: its own values over `[llm]`.
+    pub fn resolve(&self, fallback: &LlmConfig) -> LlmConfig {
+        LlmConfig {
+            base_url: self.base_url.clone(),
+            model: self.model.clone().unwrap_or_else(|| fallback.model.clone()),
+            api_key: self.api_key.clone().or_else(|| fallback.api_key.clone()),
+            temperature: self.temperature.or(fallback.temperature),
+            max_tokens: self.max_tokens.or(fallback.max_tokens),
+            max_tokens_field: self
+                .max_tokens_field
+                .clone()
+                .unwrap_or_else(|| fallback.max_tokens_field.clone()),
+            echo_reasoning: self.echo_reasoning.unwrap_or(fallback.echo_reasoning),
+            // Timeouts, retries, and headers are endpoint plumbing: inherit.
+            ..fallback.clone()
+        }
+    }
 }
 
 /// An OpenAI-protocol compatible chat completions endpoint.
@@ -392,5 +438,39 @@ mod tests {
             "#,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn backend_resolve_overrides_and_inherits() {
+        let fallback = LlmConfig {
+            base_url: "http://fallback:1/v1".into(),
+            model: "fallback-model".into(),
+            api_key: Some("fallback-key".into()),
+            temperature: Some(0.3),
+            max_tokens: Some(512),
+            max_tokens_field: "max_tokens".into(),
+            echo_reasoning: true,
+            ..LlmConfig::default()
+        };
+        let backend = BackendConfig {
+            name: "second".into(),
+            base_url: "http://second:2/v1".into(),
+            model: Some("second-model".into()),
+            api_key: None,
+            temperature: Some(0.7),
+            ..BackendConfig::default()
+        };
+        let resolved = backend.resolve(&fallback);
+        // Own values win.
+        assert_eq!(resolved.base_url, "http://second:2/v1");
+        assert_eq!(resolved.model, "second-model");
+        assert_eq!(resolved.temperature, Some(0.7));
+        // Inherited when unset.
+        assert_eq!(resolved.api_key.as_deref(), Some("fallback-key"));
+        assert_eq!(resolved.max_tokens, Some(512));
+        assert_eq!(resolved.max_tokens_field, "max_tokens");
+        assert!(resolved.echo_reasoning);
+        // The fallback is untouched.
+        assert_eq!(fallback.model, "fallback-model");
     }
 }
