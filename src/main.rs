@@ -318,6 +318,29 @@ timeout_secs = 30
 allow_private_networks = false
 max_redirects = 5
 
+[session]
+# Keep transcripts on disk so a client can session/load them later.
+persist = true
+# store_dir = "/custom/path"
+
+[delegate]
+# How long a peer agent may take before it is killed.
+timeout_secs = 600
+# Peers are explicit: a delegated run may spend money, so nothing is discovered.
+# [[delegate.peers]]
+# name = "reviewer"
+# description = "Read-only reviewer with a different model"
+# command = "some-acp-agent"
+# args = ["--read-only"]
+
+[research]
+# Parallel fan-out over several questions.
+enabled = true
+max_branches = 4
+concurrency = 4
+branch_timeout_secs = 240
+branch_excerpt_chars = 1200
+
 [workspace]
 # Additional directories tools may access, beyond the session cwd.
 extra_roots = []

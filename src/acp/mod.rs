@@ -9,13 +9,15 @@
 //! driven from a test without a client.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, MessageId, NewSessionRequest, NewSessionResponse, PermissionOption,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId, NewSessionRequest,
+    NewSessionResponse, PermissionOption,
     PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome, SessionId,
     SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallId,
@@ -306,6 +308,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
     let new_server = server.clone();
     let prompt_server = server.clone();
     let cancel_server = server.clone();
+    let load_server = server.clone();
 
     Agent
         .v1()
@@ -324,7 +327,11 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                     InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(
                             AgentCapabilities::new()
-                                .prompt_capabilities(PromptCapabilities::new()),
+                                .prompt_capabilities(PromptCapabilities::new())
+                                // A stored session can be resumed in a later
+                                // process, which is what makes this a continual
+                                // harness rather than a single-run one.
+                                .load_session(init_server.config.session.persist),
                         )
                         .agent_info(
                             agent_client_protocol::v1::schema::Implementation::new(
@@ -351,6 +358,14 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                     }
                     Err(error) => responder.respond_with_internal_error(error),
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoadSessionRequest,
+                        responder: Responder<LoadSessionResponse>,
+                        connection: ConnectionTo<Client>| {
+                handle_load_session(&load_server, request, connection, responder)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -460,6 +475,7 @@ fn handle_prompt(
         server.config.clone(),
         approver.clone(),
         0,
+        session.id.0.to_string(),
     ) {
         Ok(registry) => registry,
         Err(error) => return responder.respond_with_internal_error(error.to_string()),
@@ -507,6 +523,194 @@ fn handle_prompt(
         };
         responder.respond(response)
     })
+}
+
+/// Handles `session/load`, resuming a stored session.
+///
+/// ACP requires the agent to replay the loaded history to the client as
+/// `session/update` notifications, because the client keeps no transcript of
+/// its own; without the replay the user would resume into an empty-looking
+/// conversation.
+///
+/// Returns immediately, like `session/prompt`: replay is a notification stream,
+/// not something to hold the dispatch loop for.
+fn handle_load_session(
+    server: &Arc<Server>,
+    request: LoadSessionRequest,
+    connection: ConnectionTo<Client>,
+    responder: Responder<LoadSessionResponse>,
+) -> AcpResult<()> {
+    let Some(store) = server.config.session_store() else {
+        return responder.respond_with_internal_error(
+            "session persistence is disabled, so no session can be loaded",
+        );
+    };
+
+    if server.session(&request.session_id).is_some() {
+        return responder.respond_with_internal_error(format!(
+            "session {} is already active on this connection",
+            request.session_id.0
+        ));
+    }
+
+    let workspace = match Workspace::new(&request.cwd, &server.config.workspace.extra_roots) {
+        Ok(workspace) => workspace,
+        Err(error) => return responder.respond_with_internal_error(error.to_string()),
+    };
+
+    let session_id = request.session_id.clone();
+    let server = server.clone();
+    let connection_for_task = connection.clone();
+
+    connection.spawn(async move {
+        let loaded = store.load(&session_id.0).await;
+        let (state, stored_cwd, _turns) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                responder.respond_with_internal_error(format!(
+                    "cannot load session {}: {error}",
+                    session_id.0
+                ))?;
+                return Ok(());
+            }
+        };
+
+        if !same_path(&stored_cwd, &request.cwd) {
+            responder.respond_with_internal_error(format!(
+                "session {} belongs to {}, not {}",
+                session_id.0,
+                stored_cwd.display(),
+                request.cwd.display()
+            ))?;
+            return Ok(());
+        }
+
+        tracing::info!(
+            session = %session_id.0,
+            messages = state.messages.len(),
+            turns = state.turns,
+            "session loaded, replaying history"
+        );
+
+        // Replay before responding, so a client that renders the response also
+        // has the history in hand.
+        replay_history(&connection_for_task, &session_id, &state);
+
+        let session = Arc::new(Session {
+            id: session_id,
+            workspace,
+            turn: Arc::new(Mutex::new(())),
+            state: Mutex::new(state),
+            cancel: StdMutex::new(CancellationToken::new()),
+            always_allowed: Arc::new(StdMutex::new(HashSet::new())),
+        });
+        if let Err(error) = server.insert(session) {
+            responder.respond_with_internal_error(error)?;
+            return Ok(());
+        }
+        responder.respond(LoadSessionResponse::new())
+    })
+}
+
+/// Whether two paths name the same workspace, comparing canonical forms when
+/// they exist so a symlinked cwd is not treated as a different project.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// Sends the stored conversation to the client as `session/update`s.
+fn replay_history(connection: &ConnectionTo<Client>, session_id: &SessionId, state: &ConversationState) {
+    let send = |update: SessionUpdate| {
+        if let Err(error) =
+            connection.send_notification(SessionNotification::new(session_id.clone(), update))
+        {
+            tracing::warn!(%error, "failed to replay history");
+        }
+    };
+
+    let mut message_index = 0usize;
+    for message in &state.messages {
+        message_index += 1;
+        let message_id = MessageId::new(format!("replay-{message_index}"));
+        match message.role.as_str() {
+            "user" => {
+                if let Some(text) = &message.content
+                    && !text.is_empty()
+                {
+                    send(SessionUpdate::UserMessageChunk(
+                        ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone())))
+                            .message_id(message_id),
+                    ));
+                }
+            }
+            "assistant" => {
+                // Reasoning is not replayed: it is the model's scratch space and
+                // can be large enough to flood a client's view.
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        let raw: serde_json::Value = serde_json::from_str(&call.function.arguments)
+                            .unwrap_or_else(|_| {
+                                serde_json::Value::String(call.function.arguments.clone())
+                            });
+                        send(SessionUpdate::ToolCall(
+                            agent_client_protocol::v1::schema::ToolCall::new(
+                                ToolCallId::new(call.id.clone()),
+                                format!("{} {}", call.function.name, summarise_args(&raw)),
+                            )
+                            .kind(ToolKind::Other)
+                            .status(ToolCallStatus::Completed)
+                            .raw_input(raw),
+                        ));
+                    }
+                }
+                if let Some(text) = &message.content
+                    && !text.is_empty()
+                {
+                    send(SessionUpdate::AgentMessageChunk(
+                        ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone())))
+                            .message_id(message_id),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Surface the carried-over context so the user can see what was restored.
+    if let Some(summary) = &state.summary {
+        send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(format!(
+                "[resumed: earlier conversation was compacted]\n{}",
+                summary.trim()
+            ))),
+        )));
+    }
+    if let Some(notes) = &state.notes {
+        send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(format!(
+                "[restored working notes]\n{}",
+                notes.trim()
+            ))),
+        )));
+    }
+}
+
+/// A short rendering of tool arguments for a replayed tool call title.
+fn summarise_args(raw: &serde_json::Value) -> String {
+    raw.get("path")
+        .or_else(|| raw.get("command"))
+        .or_else(|| raw.get("url"))
+        .or_else(|| raw.get("prompt"))
+        .and_then(|value| value.as_str())
+        .map(|text| {
+            let mut end = text.len().min(60);
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// Flattens a prompt to text. Non-text blocks are noted rather than dropped

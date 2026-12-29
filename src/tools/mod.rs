@@ -98,6 +98,9 @@ pub struct ToolRegistry {
     http: reqwest::Client,
     /// Nesting level of the agent using this registry. 0 is the top level.
     depth: usize,
+    /// Session this registry belongs to, so the agent loop can persist state
+    /// under the id the client uses.
+    session_id: String,
 }
 
 impl ToolRegistry {
@@ -106,6 +109,7 @@ impl ToolRegistry {
         config: Arc<Config>,
         approver: Arc<dyn Approver>,
         depth: usize,
+        session_id: impl Into<String>,
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -113,7 +117,19 @@ impl ToolRegistry {
             .timeout(std::time::Duration::from_secs(config.browser.timeout_secs))
             .user_agent(config.browser.user_agent.clone())
             .build()?;
-        Ok(Self { workspace, config, approver, http, depth })
+        Ok(Self {
+            workspace,
+            config,
+            approver,
+            http,
+            depth,
+            session_id: session_id.into(),
+        })
+    }
+
+    /// The session id the client knows this conversation by.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Nesting level of the agent using this registry.
@@ -123,8 +139,16 @@ impl ToolRegistry {
 
     /// Registry for a `task` subagent: one level deeper, same workspace and
     /// approver. Delegation disappears once the configured depth is reached.
+    /// Subagents share the session id but never persist: their transcript is
+    /// an implementation detail, and writing it would race the parent's save.
     pub fn for_subagent(&self) -> Result<Self> {
-        Self::new(self.workspace.clone(), self.config.clone(), self.approver.clone(), self.depth + 1)
+        Self::new(
+            self.workspace.clone(),
+            self.config.clone(),
+            self.approver.clone(),
+            self.depth + 1,
+            self.session_id.clone(),
+        )
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -249,6 +273,50 @@ impl ToolRegistry {
             ));
         }
 
+        if !self.config.delegate.peers.is_empty() {
+            let peers = self
+                .config
+                .delegate
+                .peers
+                .iter()
+                .map(|peer| format!("{} ({})", peer.name, peer.description))
+                .collect::<Vec<_>>()
+                .join("; ");
+            tools.push(ToolDefinition::new(
+                "delegate",
+                "Hand a sub-task to a different agent over ACP and return its final answer. Use the peer whose description matches the work; it has its own tools, model, and cost.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "peer": { "type": "string", "description": format!("One of: {peers}") },
+                        "prompt": { "type": "string", "description": "Self-contained instruction for the peer." }
+                    },
+                    "required": ["peer", "prompt"]
+                }),
+            ));
+        }
+
+        if self.config.research.enabled && self.depth < self.config.limits.subagent_depth {
+            tools.push(ToolDefinition::new(
+                "research",
+                "Investigate several independent questions in parallel, each in its own context, and return a collated digest. Use it when the answer needs breadth rather than depth — sweeping many files or checking several hypotheses at once.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": format!(
+                                "Independent questions. At most {} are attempted.",
+                                self.config.research.max_branches
+                            )
+                        }
+                    },
+                    "required": ["questions"]
+                }),
+            ));
+        }
+
         if self.depth < self.config.limits.subagent_depth {
             tools.push(ToolDefinition::new(
                 "task",
@@ -299,7 +367,7 @@ impl ToolRegistry {
             "fetch_url" => {
                 browser::fetch_url(&self.http, &self.config.browser, args, cancel).await
             }
-            "update_notes" | "task" => {
+            "update_notes" | "task" | "delegate" | "research" => {
                 ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
             }
             other => ToolOutcome::err(format!("unknown tool {other:?}")),

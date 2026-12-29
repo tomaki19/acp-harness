@@ -2,6 +2,7 @@
 
 pub mod context;
 pub mod prompt;
+pub mod session;
 
 use std::sync::Arc;
 
@@ -61,6 +62,15 @@ impl EventSink for NullSink {
     fn notes_updated(&self, _notes: &str) {}
 }
 
+/// A boxed drive future.
+///
+/// Named rather than inlined: `drive` recurses through the research fan-out
+/// (drive -> fan_out -> run_branch -> drive), so the type has to be erased to
+/// break the cycle, and spelling it out at the signature was unreadable.
+pub type DriveFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<TurnResult>> + Send + 'a>,
+>;
+
 /// Why a turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
@@ -113,12 +123,33 @@ impl Agent {
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
-        self.drive(state, registry, approver, sink, cancel).await
+        let result = self.drive(state, registry, approver, sink, cancel).await;
+
+        // Persist whatever happened, including a failed or cancelled turn: the
+        // partial work is still the truth about this session.
+        if let Some(store) = self.config.session_store() {
+            let id = registry.session_id();
+            if let Err(error) = store.save(id, registry.workspace().primary(), state).await {
+                tracing::warn!(%error, session = %id, "could not persist session");
+            }
+        }
+        result
     }
 
     /// The loop itself. Shared by top-level turns and subagents so both behave
     /// identically.
-    async fn drive(
+    fn drive<'a>(
+        &'a self,
+        state: &'a mut ConversationState,
+        registry: &'a ToolRegistry,
+        approver: Arc<dyn Approver>,
+        sink: &'a dyn EventSink,
+        cancel: &'a CancellationToken,
+    ) -> DriveFuture<'a> {
+        Box::pin(self.drive_inner(state, registry, approver, sink, cancel))
+    }
+
+    async fn drive_inner(
         &self,
         state: &mut ConversationState,
         registry: &ToolRegistry,
@@ -299,6 +330,8 @@ impl Agent {
                 sink.notes_updated(content);
                 ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
             }
+            "delegate" => self.delegate_to_peer(&args, approver.clone(), cancel).await,
+            "research" => self.fan_out(&args, registry, approver.clone(), cancel).await,
             "task" => {
                 let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                     return ToolOutcome::err("missing required argument: prompt");
@@ -360,6 +393,189 @@ impl Agent {
 
     /// Builds the message list: system prompt (with notes and summary) then
     /// history.
+    /// Hands a sub-task to a *different* agent over ACP (§ agent-to-agent).
+    async fn delegate_to_peer(
+        &self,
+        args: &Value,
+        approver: Arc<dyn Approver>,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let Some(peer_name) = args.get("peer").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: peer");
+        };
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: prompt");
+        };
+        let Some(peer) = self.config.delegate.peers.iter().find(|p| p.name == peer_name) else {
+            let known: Vec<&str> =
+                self.config.delegate.peers.iter().map(|p| p.name.as_str()).collect();
+            return ToolOutcome::err(format!(
+                "unknown peer {peer_name:?}; configured peers: {known:?}"
+            ));
+        };
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let outcome = crate::acp_client::delegate(
+            &peer.command,
+            &peer.args,
+            &cwd,
+            prompt,
+            approver,
+            std::time::Duration::from_secs(self.config.delegate.timeout_secs),
+            cancel,
+        )
+        .await;
+
+        match outcome {
+            // A peer that stopped for any reason other than finishing is not a
+            // completed result, and must not be presented as one.
+            Ok(outcome) if outcome.stop_reason != "end_turn" => ToolOutcome::err(format!(
+                "[peer {peer_name} did not finish (stop reason: {}); its partial output is below \
+                 and must not be treated as complete]\n\n{}",
+                outcome.stop_reason, outcome.text
+            )),
+            Ok(outcome) if outcome.text.trim().is_empty() => {
+                ToolOutcome::err(format!("peer {peer_name} returned no text"))
+            }
+            Ok(outcome) => ToolOutcome::ok(format!("[from {peer_name}]\n{}", outcome.text)),
+            Err(error) => ToolOutcome::err(format!("delegating to {peer_name} failed: {error}")),
+        }
+    }
+
+    /// Runs many independent sub-investigations at once and collates them
+    /// (§ brute-force automated research).
+    ///
+    /// Breadth is what makes this different from `task`: each question gets its
+    /// own context and they run concurrently, so wall-clock cost is the slowest
+    /// branch rather than the sum. The parent receives a compact digest, not the
+    /// full transcripts.
+    async fn fan_out(
+        &self,
+        args: &Value,
+        registry: &ToolRegistry,
+        approver: Arc<dyn Approver>,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let Some(questions) = args.get("questions").and_then(Value::as_array) else {
+            return ToolOutcome::err("missing required argument: questions (array of strings)");
+        };
+        let mut questions: Vec<String> = questions
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_owned)
+            .collect();
+
+        if questions.is_empty() {
+            return ToolOutcome::err("questions was empty");
+        }
+        let limit = self.config.research.max_branches.max(1);
+        let dropped = questions.len().saturating_sub(limit);
+        questions.truncate(limit);
+
+        let concurrency = self.config.research.concurrency.clamp(1, limit);
+        let excerpt = self.config.research.branch_excerpt_chars;
+        let branch_timeout = std::time::Duration::from_secs(
+            self.config.research.branch_timeout_secs.clamp(30, 1800),
+        );
+
+        // One shared semaphore bounds how many branches run at once: fanning
+        // out to N is not the same as running N subagents concurrently.
+        let gate = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let mut tasks = Vec::with_capacity(questions.len());
+
+        for (position, question) in questions.into_iter().enumerate() {
+            let gate = gate.clone();
+            let approver = approver.clone();
+            let brief = format!(
+                "You are one branch of a parallel investigation. Answer only this question, \
+                 concisely and with evidence from the workspace. If you cannot answer it, say \
+                 what you found and what blocked you.\n\nQuestion: {question}"
+            );
+            let sub_registry = match registry.for_subagent() {
+                Ok(registry) => registry,
+                Err(error) => {
+                    return ToolOutcome::err(format!("cannot start branch: {error}"));
+                }
+            };
+            let cancel = cancel.clone();
+
+            tasks.push(tokio::spawn(async move {
+                let _permit = match gate.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => return (position, question, Err("investigation cancelled".into())),
+                };
+                let mut state = ConversationState::new();
+                state.push(Message::user(brief));
+
+                // Each branch builds its own driver from the same config, so
+                // branches never share mutable state.
+                let outcome = tokio::time::timeout(
+                    branch_timeout,
+                    run_branch(&sub_registry, approver, &mut state, &cancel),
+                )
+                .await;
+                let result = match outcome {
+                    Ok(Ok(text)) => Ok(text),
+                    Ok(Err(error)) => Err(format!("{error}")),
+                    Err(_) => Err(format!("timed out after {}s", branch_timeout.as_secs())),
+                };
+                (position, question, result)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            match task.await {
+                Ok(entry) => results.push(entry),
+                Err(error) => results.push((usize::MAX, String::from("?"), Err(format!("{error}")))),
+            }
+        }
+        results.sort_by_key(|(position, _, _)| *position);
+
+        let mut report = String::new();
+        let mut failures = 0usize;
+        for (index, (_, question, outcome)) in results.iter().enumerate() {
+            report.push_str(&format!("\n### {}. {question}\n", index + 1));
+            match outcome {
+                Ok(text) => {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        failures += 1;
+                        report.push_str("(no answer)\n");
+                    } else {
+                        report.push_str(&truncate_chars(text, excerpt));
+                        report.push('\n');
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    report.push_str(&format!("(failed: {error})\n"));
+                }
+            }
+        }
+
+        let header = format!(
+            "Investigated {} question(s) in parallel; {} failed.{}",
+            results.len(),
+            failures,
+            if dropped > 0 {
+                format!(" {dropped} question(s) were not attempted (branch limit).")
+            } else {
+                String::new()
+            }
+        );
+        let combined = format!("{header}\n{report}");
+
+        // Partial answers are still useful, but the caller must know they are
+        // partial rather than treat a gap as a finding of "nothing there".
+        if failures == results.len() {
+            return ToolOutcome::err(combined);
+        }
+        ToolOutcome::ok(combined)
+    }
+
     fn assemble(&self, state: &ConversationState, registry: &ToolRegistry) -> Vec<Message> {
         let system = prompt::system_prompt(
             registry.workspace().primary(),
@@ -375,6 +591,32 @@ impl Agent {
     pub fn limits(&self) -> &Limits {
         &self.config.limits
     }
+}
+
+/// Runs one research branch to a final answer.
+///
+/// Kept separate from [`Agent::spawn_subagent`] so branches can run concurrently
+/// on their own state without borrowing the orchestrator.
+async fn run_branch(
+    registry: &ToolRegistry,
+    approver: Arc<dyn Approver>,
+    state: &mut ConversationState,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let agent = Agent::new(Arc::new(registry.config().clone()))?;
+    let result = agent.drive(state, registry, approver, &NullSink, cancel).await?;
+    Ok(result.text)
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 /// Human-readable summary of a tool call, used for the title shown in clients.

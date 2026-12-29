@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub llm: LlmConfig,
+    pub session: SessionConfig,
+    pub delegate: DelegateConfig,
+    pub research: ResearchConfig,
     pub limits: Limits,
     pub console: ConsoleConfig,
     pub browser: BrowserConfig,
@@ -180,6 +183,83 @@ impl Default for BrowserConfig {
     }
 }
 
+/// Session persistence, the *continual harness* shape.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Keep sessions on disk so a client can resume them after the harness
+    /// process exits.
+    pub persist: bool,
+    /// Where transcripts live. Defaults to
+    /// `$XDG_STATE_HOME/acp-harness/sessions`.
+    pub store_dir: Option<PathBuf>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self { persist: true, store_dir: None }
+    }
+}
+
+/// Agent-to-agent delegation: prompting another ACP agent.
+///
+/// Off by default. Enabling it lets a model spend money in another agent, so it
+/// must be an explicit choice rather than something discovered at runtime.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegateConfig {
+    /// ACP agents this harness may hand work to.
+    pub peers: Vec<PeerConfig>,
+    /// How long a peer may take before its process is killed.
+    pub timeout_secs: u64,
+}
+
+impl Default for DelegateConfig {
+    fn default() -> Self {
+        Self { peers: Vec::new(), timeout_secs: 600 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// Name the model uses to reach this peer.
+    pub name: String,
+    /// One-line description shown to the model.
+    pub description: String,
+    /// Command that speaks ACP on stdin/stdout.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Brute-force research: many probes in parallel, collated.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResearchConfig {
+    pub enabled: bool,
+    /// Most sub-questions one `research` call may fan out to.
+    pub max_branches: usize,
+    /// How many run at once.
+    pub concurrency: usize,
+    /// Wall-clock cap for one branch.
+    pub branch_timeout_secs: u64,
+    /// Characters of each branch's answer kept in the collated result.
+    pub branch_excerpt_chars: usize,
+}
+
+impl Default for ResearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_branches: 4,
+            concurrency: 4,
+            branch_timeout_secs: 240,
+            branch_excerpt_chars: 1200,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
@@ -241,6 +321,19 @@ impl Config {
                 .with_context(|| "HARNESS_MAX_ITERATIONS must be an integer")?;
         }
         Ok(())
+    }
+
+    /// The session store, when persistence is enabled.
+    pub fn session_store(&self) -> Option<crate::agent::session::SessionStore> {
+        if !self.session.persist {
+            return None;
+        }
+        Some(crate::agent::session::SessionStore::new(
+            self.session
+                .store_dir
+                .clone()
+                .unwrap_or_else(crate::agent::session::SessionStore::default_root),
+        ))
     }
 
     /// The chat completions URL derived from `llm.base_url`.

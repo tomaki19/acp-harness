@@ -108,6 +108,58 @@ Two mechanisms keep a long run alive inside a fixed window:
   `update_notes`. They live outside the message list and are re-injected into
   the system prompt every turn, so compaction cannot lose them.
 
+### Persistence (continual harness)
+
+Sessions survive process exit. Transcripts are written after every turn to
+`$XDG_STATE_HOME/acp-harness/sessions/<session-id>.json`, atomically, so a crash
+mid-write cannot corrupt one. The harness advertises `loadSession` and answers
+`session/load`: the stored messages are replayed to the client as
+`session/update`s, because ACP clients keep no transcript of their own. Resuming
+a session in a different working directory is refused rather than silently run
+in the wrong place.
+
+What is stored is the loop's own state — messages, notes, and the compaction
+summary — not a rendering of it, so resuming restores the agent's working memory
+rather than just its scrollback.
+
+### Delegation
+
+There are two distinct ways to hand work outward, and they are not
+interchangeable:
+
+| tool | goes to | keeps |
+| --- | --- | --- |
+| `task` | a fresh copy of *this* loop | the same model and tools |
+| `delegate` | a *different* ACP agent | that agent's own model, tools, cost |
+
+`delegate` speaks ACP as a client: it spawns the peer, prompts it, and returns
+its final answer. The peer's permission requests are relayed to this session's
+approver, so delegating cannot launder consent. Peers are configured
+explicitly — never discovered — because a delegated run may spend money:
+
+```toml
+[[delegate.peers]]
+name = "reviewer"
+description = "Read-only reviewer with a different model"
+command = "some-acp-agent"
+args = ["--read-only"]
+```
+
+A peer that stops for any reason other than finishing is reported as
+incomplete, the same rule as `task`.
+
+### Parallel research (brute force)
+
+`research` fans several independent questions out at once and returns a
+collated digest. Breadth is the point: each branch gets its own context and they
+run concurrently behind a semaphore, so wall-clock cost is the slowest branch
+rather than the sum. The parent sees excerpts, not full transcripts, so breadth
+does not cost it its own context window.
+
+Partial results are labelled as partial. A branch that fails is reported as a
+failure, never as a finding of "nothing there" — the failure mode this shape
+invites.
+
 ### Delegation
 
 `task` runs a subtask in a fresh context and returns only its final answer, for
@@ -126,7 +178,9 @@ systems fall into.
 | `run_command` | run a shell command |
 | `fetch_url` | read a web page as text |
 | `update_notes` | maintain persistent notes |
-| `task` | delegate a subtask |
+| `task` | delegate to a fresh copy of this loop |
+| `delegate` | hand work to a different ACP agent |
+| `research` | parallel fan-out over several questions |
 
 ## Safety model
 
@@ -188,6 +242,8 @@ These are real and should not be papered over.
   unprivileged user namespaces.
 - **Text only.** Image, audio, and `resource_link` prompt blocks are ignored,
   and client-supplied MCP servers are not connected.
+- **`research` is fan-out, not search.** It parallelises questions the model
+  writes; it has no crawler, no ranking, and no deduplication across branches.
 - **Endpoint quirks are configured, not detected.** `temperature`,
   `max_tokens_field` and `echo_reasoning` exist because model families disagree
   about what they accept; the harness does not probe for the right combination.

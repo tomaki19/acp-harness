@@ -1,0 +1,263 @@
+//! Agent-to-agent: this harness acting as an ACP *client* of another agent.
+//!
+//! The harness is normally the agent side of ACP. Here it takes the client
+//! role, spawning a subprocess that speaks ACP and prompting it. That is the
+//! "agent-to-agent communication" shape: work goes to a *different* agent with
+//! its own tools and model, not to another copy of this loop.
+//!
+//! Two rules make this safe to expose to a model:
+//!
+//! * the peer's permission requests are relayed to this session's approver, so
+//!   delegating cannot launder consent;
+//! * only the peer's final text is returned, so a chatty worker cannot flood
+//!   the caller's context.
+
+use std::path::Path;
+use std::process::Stdio as ProcessStdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionId, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent,
+};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, Client};
+use agent_client_protocol::schema::ProtocolVersion;
+use anyhow::{Context, Result};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::policy::Action;
+use crate::tools::{ApprovalRequest, Approver, Decision};
+
+/// How a delegated run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateOutcome {
+    /// The peer's final assistant text.
+    pub text: String,
+    /// Stop reason, spelled as ACP spells it.
+    pub stop_reason: String,
+    /// How many approval prompts the peer raised.
+    pub approvals: usize,
+}
+
+/// Prompts another ACP agent and returns its final answer.
+///
+/// The peer is spawned for the run and killed afterwards: delegation is
+/// per-request, so a wedged peer cannot wedge the harness.
+pub async fn delegate(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    prompt: &str,
+    approver: Arc<dyn Approver>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<DelegateOutcome> {
+    let mut child = tokio::process::Command::new(command)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(ProcessStdio::piped())
+        .stdout(ProcessStdio::piped())
+        // The peer's stderr is discarded: it belongs to the peer, and leaking it
+        // into our transcript would interleave two agents' diagnostics.
+        .stderr(ProcessStdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning peer agent {command}"))?;
+
+    let stdin = child.stdin.take().context("peer stdin unavailable")?;
+    let stdout = child.stdout.take().context("peer stdout unavailable")?;
+    // `ByteStreams::new` takes (outgoing, incoming); tokio's pipes need the
+    // futures adapter because the SDK is generic over the futures traits.
+    let transport = agent_client_protocol::ByteStreams::new(
+        tokio_util::compat::TokioAsyncWriteCompatExt::compat_write(stdin),
+        tokio_util::compat::TokioAsyncReadCompatExt::compat(stdout),
+    );
+
+    let (result_tx, mut result_rx) = mpsc::channel::<Result<DelegateOutcome>>(1);
+    let text: Arc<tokio::sync::Mutex<String>> = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let approvals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let prompt_text = prompt.to_string();
+    let prompt_cwd = cwd.to_path_buf();
+    let text_sink = text.clone();
+    let approval_counter = approvals.clone();
+
+    let run = async {
+        Client
+            .v1()
+            .name("acp-harness-delegator")
+            // Collect the peer's streamed assistant text as it arrives.
+            .on_receive_notification(
+                {
+                    let text = text_sink.clone();
+                    async move |notification: SessionNotification,
+                                _connection: ConnectionTo<Agent>| {
+                        if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                            && let ContentBlock::Text(body) = chunk.content
+                        {
+                            text.lock().await.push_str(&body.text);
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            // Relay the peer's approval prompts to our own approver.
+            .on_receive_request(
+                {
+                    let approver = approver.clone();
+                    let count = approval_counter.clone();
+                    async move |request: RequestPermissionRequest,
+                                responder: agent_client_protocol::v1::Responder<
+                        RequestPermissionResponse,
+                    >,
+                                _connection: ConnectionTo<Agent>| {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let title = request
+                            .tool_call
+                            .fields
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| "delegated action".to_string());
+                        let ask = ApprovalRequest {
+                            action: Action::Execute,
+                            tool_call_id: request.tool_call.tool_call_id.0.to_string(),
+                            title: format!("Peer agent: {title}"),
+                            detail: request
+                                .tool_call
+                                .fields
+                                .raw_input
+                                .clone()
+                                .unwrap_or(serde_json::Value::Null),
+                        };
+                        let decision = approver.approve(&ask).await;
+                        let outcome = match decision {
+                            Decision::Allow => RequestPermissionOutcome::Selected(
+                                SelectedPermissionOutcome::new(PermissionOptionId::new(
+                                    "allow_once",
+                                )),
+                            ),
+                            // A refusal is reported as an explicit rejection, not
+                            // a cancellation: the peer must know a human said no.
+                            Decision::Reject(_) => RequestPermissionOutcome::Selected(
+                                SelectedPermissionOutcome::new(PermissionOptionId::new(
+                                    "reject_once",
+                                )),
+                            ),
+                        };
+                        responder.respond(RequestPermissionResponse::new(outcome))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
+                let outcome = drive_peer(&connection, prompt_cwd, prompt_text).await;
+                let _ = result_tx.send(outcome).await;
+                Ok(())
+            })
+            .await
+    };
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("delegation cancelled")),
+        _ = &mut deadline => Err(anyhow::anyhow!(
+            "peer agent did not finish within {}s",
+            timeout.as_secs()
+        )),
+        message = result_rx.recv() => match message {
+            Some(result) => result,
+            None => Err(anyhow::anyhow!("peer closed without answering")),
+        },
+    };
+
+    // Drop the connection future and take the process with it.
+    drop(run);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    match outcome {
+        Ok(mut outcome) => {
+            // The peer may have sent text in chunks and none in the final
+            // message, so the accumulator is the authority on its answer.
+            let collected = text.lock().await;
+            if !collected.trim().is_empty() {
+                outcome.text = collected.clone();
+            }
+            outcome.approvals = approvals.load(std::sync::atomic::Ordering::Relaxed);
+            Ok(outcome)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Initializes the peer, opens a session, and sends one prompt.
+async fn drive_peer(
+    connection: &ConnectionTo<Agent>,
+    cwd: std::path::PathBuf,
+    prompt: String,
+) -> Result<DelegateOutcome> {
+    connection
+        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+        .block_task()
+        .await
+        .context("peer refused initialize")?;
+
+    let session = connection
+        .send_request(NewSessionRequest::new(cwd))
+        .block_task()
+        .await
+        .context("peer refused session/new")?;
+    let session_id: SessionId = session.session_id;
+
+    let response = connection
+        .send_request(PromptRequest::new(
+            session_id,
+            vec![ContentBlock::Text(TextContent::new(prompt))],
+        ))
+        .block_task()
+        .await
+        .context("peer refused the prompt")?;
+
+    Ok(DelegateOutcome {
+        text: String::new(),
+        stop_reason: match response.stop_reason {
+            StopReason::EndTurn => "end_turn".into(),
+            StopReason::MaxTokens => "max_tokens".into(),
+            StopReason::MaxTurnRequests => "max_turn_requests".into(),
+            StopReason::Refusal => "refusal".into(),
+            StopReason::Cancelled => "cancelled".into(),
+            other => format!("{other:?}"),
+        },
+        approvals: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_peer_binary_is_reported_clearly() {
+        let outcome = delegate(
+            "/nonexistent/peer-agent-binary",
+            &[],
+            Path::new("/tmp"),
+            "hi",
+            Arc::new(crate::tools::AutoApprover(true)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("spawning peer agent"), "{error}");
+    }
+}

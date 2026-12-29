@@ -52,6 +52,7 @@ class Client:
             env=env,
         )
         self.workspace = workspace
+        self.session_id = None
         self.prompt_id = None
         self.updates = []
         self.text = []
@@ -197,7 +198,85 @@ def run_session(client, deadline, prompt, cancel):
 
     if not state["ended"]:
         client.error = client.error or "timed out waiting for the prompt to finish"
+    client.session_id = state["session"]
     return state
+
+
+def resume_check(binary, workspace, session_id):
+    """Start a second harness process and load the finished session in it."""
+    if not session_id:
+        print("!! no session id to resume", file=sys.stderr)
+        return False
+    client = Client(binary, workspace)
+    replayed = {"user": 0, "agent": 0, "thought": 0}
+    loaded = False
+    initialized = False
+    try:
+        client.send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+                "clientInfo": {"name": "acp-smoke-resume", "version": "0.1.0"},
+            },
+        })
+        deadline = time.time() + 60
+        while time.time() < deadline and not loaded:
+            raw = client.proc.stdout.readline()
+            if not raw:
+                break
+            try:
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            if message.get("method") == "session/update":
+                kind = message["params"]["update"].get("sessionUpdate")
+                if kind == "user_message_chunk":
+                    replayed["user"] += 1
+                elif kind == "agent_message_chunk":
+                    replayed["agent"] += 1
+                elif kind == "agent_thought_chunk":
+                    replayed["thought"] += 1
+                continue
+
+            if message.get("id") == 1:
+                if "error" in message:
+                    print(f"!! initialize failed: {message['error']}", file=sys.stderr)
+                    return False
+                initialized = True
+                # The SDK refuses session/load until initialization completes,
+                # so the two cannot be pipelined.
+                client.send({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {"sessionId": session_id, "cwd": workspace, "mcpServers": []},
+                })
+                continue
+
+            if message.get("id") == 2:
+                if "error" in message:
+                    print(f"!! session/load failed: {message['error']}", file=sys.stderr)
+                    return False
+                loaded = True
+    finally:
+        stderr = client.stderr()
+        client.close()
+
+    print(f"initialized: {initialized}")
+    print(f"session/load ok: {loaded}")
+    print(f"replayed updates: {replayed}")
+    if stderr.strip():
+        interesting = [
+            line for line in stderr.strip().splitlines()
+            if "session loaded" in line or "load" in line.lower()
+        ]
+        if interesting:
+            print(f"agent: {interesting[-1]}")
+    return loaded and replayed["user"] > 0 and replayed["agent"] > 0
 
 
 def main():
@@ -210,6 +289,11 @@ def main():
         "--cancel",
         action="store_true",
         help="send session/cancel shortly after the prompt starts",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="after the turn, restart the process and session/load the session",
     )
     args = parser.parse_args()
 
@@ -251,6 +335,7 @@ def main():
             },
         })
         run_session(client, deadline, args.prompt, args.cancel)
+        session_id = client.session_id
     finally:
         stderr = client.stderr()
         client.close()
@@ -276,6 +361,12 @@ def main():
     if stderr.strip():
         print("\nagent stderr (tail):")
         print("\n".join(stderr.strip().splitlines()[-12:]))
+
+    if args.resume:
+        print("\n=== resume in a fresh process ===")
+        resumed = resume_check(args.binary, workspace, session_id)
+        if not resumed:
+            return 1
 
     if args.keep:
         print(f"\nworkspace kept: {workspace}")

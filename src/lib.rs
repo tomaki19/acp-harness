@@ -12,6 +12,7 @@
 //! * [`config`] — defaults, TOML, environment overrides.
 
 pub mod acp;
+pub mod acp_client;
 pub mod agent;
 pub mod config;
 pub mod llm;
