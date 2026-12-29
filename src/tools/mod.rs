@@ -35,17 +35,21 @@ impl ToolOutcome {
         Self { output: output.into(), is_error: true }
     }
 
-    /// Clamps output so one chatty command cannot blow the context window.
+    /// Clamps output so one chatty call cannot blow the context window.
     ///
-    /// Keeps the head *and* the tail. A build failure puts its errors at the
-    /// end, so head-only truncation hands the model the boilerplate and hides
-    /// the reason it failed.
-    pub fn clamp(self, max_bytes: usize) -> Self {
+    /// Which end to favour depends on what the content is *for*. A command's
+    /// failure is at the end of its output; a document's subject matter is at
+    /// the start and its footer is not worth the budget. See [`Tail`].
+    pub fn clamp(self, max_bytes: usize, strategy: Tail) -> Self {
         if self.output.len() <= max_bytes {
             return self;
         }
-        // Failures are usually at the end, so the tail gets the larger share.
-        let tail_budget = max_bytes * 2 / 3;
+        let tail_budget = match strategy {
+            // Failures are usually at the end, so the tail gets the larger share.
+            Tail::Heavy => max_bytes * 2 / 3,
+            // A document or a file listing: the head carries the content.
+            Tail::Light => max_bytes / 4,
+        };
         let head_budget = max_bytes - tail_budget;
 
         let head_end = floor_boundary(&self.output, head_budget);
@@ -54,12 +58,24 @@ impl ToolOutcome {
 
         let mut output = String::with_capacity(max_bytes + 64);
         output.push_str(&self.output[..head_end]);
-        output.push_str(&format!(
-            "\n… [{omitted} bytes omitted] …\n"
-        ));
+        output.push_str(&format!("\n… [{omitted} bytes omitted] …\n"));
         output.push_str(&self.output[tail_start..]);
+        if strategy == Tail::Light {
+            output.push_str(
+                "\n[output truncated: use offset and limit to page through the rest]",
+            );
+        }
         Self { output, ..self }
     }
+}
+
+/// How much of a truncated result to keep at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tail {
+    /// Two thirds: for command output, where the error is the last line.
+    Heavy,
+    /// One quarter: for documents and listings, whose content is up front.
+    Light,
 }
 
 /// A request for the user's consent.
@@ -392,7 +408,13 @@ impl ToolRegistry {
             }
             other => ToolOutcome::err(format!("unknown tool {other:?}")),
         };
-        outcome.clamp(limit)
+        let strategy = match name {
+            // A build or test failure puts its reason in the final lines.
+            "run_command" => Tail::Heavy,
+            // Pages, file contents, and search hits are read from the top.
+            _ => Tail::Light,
+        };
+        outcome.clamp(limit, strategy)
     }
 
     /// Applies the approval policy. Returns the rejection reason when denied.
@@ -798,7 +820,7 @@ mod tests {
     #[test]
     fn clamp_keeps_head_and_tail() {
         let body = format!("HEAD{}TAIL", "x".repeat(4000));
-        let out = ToolOutcome::ok(body).clamp(200);
+        let out = ToolOutcome::ok(body).clamp(200, Tail::Heavy);
         assert!(out.output.starts_with("HEAD"), "{}", &out.output[..40]);
         assert!(out.output.ends_with("TAIL"), "{}", &out.output[out.output.len() - 40..]);
         assert!(out.output.contains("bytes omitted"));
@@ -809,21 +831,49 @@ mod tests {
     fn clamp_preserves_the_error_at_the_end_of_a_build_log() {
         // The failure is the last line, which head-only truncation would drop.
         let body = format!("{}error: cannot find crate `foo`", "compiling…\n".repeat(2000));
-        let out = ToolOutcome::ok(body).clamp(500);
+        let out = ToolOutcome::ok(body).clamp(500, Tail::Heavy);
         assert!(out.output.contains("cannot find crate `foo`"), "{}", out.output);
     }
 
     #[test]
     fn clamp_respects_utf8_boundaries() {
-        let out = ToolOutcome::ok("äöü".repeat(200)).clamp(10);
+        let out = ToolOutcome::ok("äöü".repeat(200)).clamp(10, Tail::Heavy);
         assert!(out.output.contains("bytes omitted"));
         // Slicing at a non-boundary would have panicked already; assert validity.
         assert!(std::str::from_utf8(out.output.as_bytes()).is_ok());
     }
 
     #[test]
+    fn clamp_favours_the_head_for_documents_and_the_tail_for_commands() {
+        // A fetched page's subject is at the top; a command's error is the last
+        // line. The same result must be trimmed differently for each.
+        let body = |head_marker: &str, tail_marker: &str| {
+            format!("{head_marker}{}{tail_marker}", "x".repeat(4000))
+        };
+
+        let document = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Light);
+        let command = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Heavy);
+
+        // Count the run of `x` kept before the omission marker: that is the head
+        // budget in effect.
+        let kept_head = |text: &str| {
+            text.split("…").next().unwrap_or(text).matches('x').count()
+        };
+        assert!(
+            kept_head(&document.output) > kept_head(&command.output),
+            "a document must keep more of its head than a command does ({} vs {})",
+            kept_head(&document.output),
+            kept_head(&command.output)
+        );
+        // Both ends survive; only the share differs.
+        assert!(document.output.starts_with("INTRO"));
+        assert!(command.output.ends_with("OUTRO"), "a command's error must survive");
+        assert!(document.output.contains("page through"), "{}", document.output);
+    }
+
+    #[test]
     fn clamp_leaves_short_output_alone() {
-        let out = ToolOutcome::ok("short").clamp(1024);
+        let out = ToolOutcome::ok("short").clamp(1024, Tail::Light);
         assert_eq!(out.output, "short");
     }
 }

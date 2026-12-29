@@ -33,14 +33,13 @@ impl ConversationState {
 
     /// Rough token usage of everything sent on every request.
     ///
-    /// `fixed_overhead` is the system prompt plus the tool schemas: they are
-    /// sent each turn and were previously left out, which made compaction
-    /// trigger too late and the context overflow.
+    /// `fixed_overhead` is the system prompt plus the tool schemas. Notes and
+    /// the summary are *in* the system prompt, so they are part of that figure
+    /// and must not be added again here — counting them twice made compaction
+    /// fire early and summarise more than it needed to.
     pub fn estimated_tokens(&self, fixed_overhead: usize) -> usize {
         fixed_overhead
             + self.messages.iter().map(Message::estimated_tokens).sum::<usize>()
-            + self.notes.as_ref().map_or(0, |n| n.len() / 4)
-            + self.summary.as_ref().map_or(0, |s| s.len() / 4)
     }
 
     pub fn push(&mut self, message: Message) {
@@ -58,8 +57,24 @@ impl ConversationState {
 pub enum Compaction {
     /// Nothing to do.
     NotNeeded,
+    /// The turn was cancelled while compacting. Distinct from `NotNeeded`
+    /// because the caller must end the turn quietly rather than treat a full
+    /// context as an error.
+    Cancelled,
     /// Messages were folded into the summary.
     Compacted { dropped: usize, summary_len: usize },
+}
+
+/// What the summariser request must look like for this endpoint.
+///
+/// The summariser is a normal chat completion, so it inherits the endpoint's
+/// quirks: some servers reject `max_tokens` in favour of
+/// `max_completion_tokens`, and some reject any temperature but their default.
+#[derive(Debug, Clone, Copy)]
+pub struct SummariserSettings<'a> {
+    pub max_tokens_field: &'a str,
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
 }
 
 /// Compacts `state` when it exceeds the configured threshold.
@@ -69,6 +84,7 @@ pub async fn maybe_compact(
     llm: &LlmClient,
     model: &str,
     fixed_overhead: usize,
+    summariser: SummariserSettings<'_>,
     cancel: &CancellationToken,
 ) -> Result<Compaction> {
     let used = state.estimated_tokens(fixed_overhead);
@@ -92,7 +108,9 @@ pub async fn maybe_compact(
     let dropped: Vec<Message> = state.messages.drain(..split).collect();
     let dropped_count = dropped.len();
 
-    let summary = match summarise(llm, model, &dropped, state.summary.as_deref(), cancel).await {
+    let summary = match summarise(llm, model, &dropped, state.summary.as_deref(), summariser, cancel)
+        .await
+    {
         Ok(summary) => summary,
         Err(error) if error.to_string() == crate::llm::CANCELLED => {
             // The user cancelled. Put the messages back: this is not a failure
@@ -102,7 +120,7 @@ pub async fn maybe_compact(
             messages.extend(std::mem::take(&mut state.messages));
             state.messages = messages;
             state.summary = restored;
-            return Ok(Compaction::NotNeeded);
+            return Ok(Compaction::Cancelled);
         }
         Err(error) => {
             // Never lose the run because the summariser failed: fall back to a
@@ -122,14 +140,32 @@ pub async fn maybe_compact(
 /// response to it (compact harder, retry once) is safe and cheap.
 pub fn is_context_overflow(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_ascii_lowercase();
+
+    // A rate limit is not an overflow, but its wording overlaps ("too many
+    // tokens"). Retrying it with a lossy compaction would throw context away to
+    // fix nothing, so exclude it first.
+    let rate_limited = text.contains("rate limit")
+        || text.contains("rate_limit")
+        || text.contains("429")
+        || text.contains("quota");
+    if rate_limited {
+        return false;
+    }
+
     [
         "context length",
         "context_length_exceeded",
+        "exceed_context_size",
+        // llama.cpp / llama-server wording, which local endpoints surface
+        // verbatim rather than translating.
+        "context size",
+        "n_ctx",
         "maximum context",
         "context window",
         "too many tokens",
         "reduce the length",
         "prompt is too long",
+        "input is too long",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -164,6 +200,7 @@ async fn summarise(
     model: &str,
     dropped: &[Message],
     previous: Option<&str>,
+    settings: SummariserSettings<'_>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let mut transcript = String::new();
@@ -194,8 +231,15 @@ async fn summarise(
         ],
         tools: Vec::new(),
         stream: false,
-        temperature: Some(0.0),
-        token_limit: Some(crate::llm::TokenLimit::named("max_tokens", 3000)),
+        // The summariser talks to the same endpoint as the agent, so it must
+        // respect the same request shape. Hardcoding `max_tokens` here meant
+        // every endpoint that requires `max_completion_tokens` silently fell
+        // back to the mechanical digest.
+        temperature: Some(settings.temperature.unwrap_or(0.0)),
+        token_limit: Some(crate::llm::TokenLimit::named(
+            settings.max_tokens_field,
+            settings.max_tokens,
+        )),
     };
     // A fixed cap can be consumed entirely by reasoning on some models, which
     // would leave no summary text and force the mechanical fallback. Give the
@@ -371,6 +415,40 @@ mod tests {
         assert!(digest.contains("earlier"));
     }
 
+    #[test]
+    fn overflow_detection_covers_llamacpp_and_excludes_rate_limits() {
+        let overflow = |text: &str| is_context_overflow(&anyhow::anyhow!("{text}"));
+
+        // Server wordings that mean the prompt did not fit.
+        assert!(overflow("the prompt exceeds the available context size"));
+        assert!(overflow("exceed_context_size"));
+        assert!(overflow("This model's maximum context length is 8192 tokens"));
+        assert!(overflow("context_length_exceeded"));
+        assert!(overflow("the input is too long for this model"));
+
+        // A rate limit mentions tokens too, and must not trigger a lossy
+        // compaction that would discard context to fix nothing.
+        assert!(!overflow("429 Too Many Requests: rate limit reached"));
+        assert!(!overflow("you have exceeded your quota of tokens"));
+        assert!(!overflow("connection reset by peer"));
+    }
+
+    #[test]
+    fn the_estimate_does_not_count_notes_and_summary_twice() {
+        // Notes and the summary are rendered into the system prompt, which the
+        // caller passes as `fixed_overhead`. Counting them again here made
+        // compaction fire far too early.
+        let mut state = ConversationState::new();
+        state.push(Message::user("hello"));
+        let without = state.estimated_tokens(1000);
+
+        state.notes = Some("x".repeat(4000));
+        state.summary = Some("y".repeat(4000));
+        let with = state.estimated_tokens(1000);
+
+        assert_eq!(without, with, "notes and summary must be counted once, in the overhead");
+    }
+
     #[tokio::test]
     async fn no_compaction_below_threshold() {
         let mut state = ConversationState::new();
@@ -384,6 +462,11 @@ mod tests {
             &llm,
             "m",
             0,
+            SummariserSettings {
+                max_tokens_field: "max_tokens",
+                max_tokens: 3000,
+                temperature: None,
+            },
             &CancellationToken::new(),
         )
         .await

@@ -713,6 +713,49 @@ fn summarise_args(raw: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// Converts a `file://` URI into a plain filesystem path.
+///
+/// Handles the three forms a client may send: `file:///abs/path` (empty
+/// authority), `file://localhost/abs/path` (localhost authority), and a
+/// percent-encoded path. Any other scheme, or a remote authority, is left alone
+/// because the tools cannot read it anyway.
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = match rest.strip_prefix("localhost") {
+        Some(path) => path,
+        None if rest.starts_with('/') => rest,
+        // A remote host in a file:// URI is not a local path.
+        None => return None,
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(percent_decode(path))
+}
+
+/// Decodes `%XX` escapes. Invalid sequences are kept verbatim rather than
+/// dropped, so a path survives even when a client encodes it loosely.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hex) = bytes.get(index + 1..index + 3)
+            && let Some(byte) = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Flattens a prompt to text.
 ///
 /// Text becomes the prompt body. Resource links are required to be supported
@@ -727,6 +770,12 @@ fn extract_text(blocks: &[ContentBlock]) -> Result<String, String> {
             ContentBlock::Text(text) => parts.push(text.text.clone()),
             ContentBlock::ResourceLink(link) => {
                 let mut rendered = format!("[resource: {} <{}>", link.name, link.uri);
+                if let Some(path) = file_uri_to_path(&link.uri) {
+                    // The tools take filesystem paths, not URLs. Without this
+                    // the model is handed a link it cannot use and reaches for
+                    // the URI as if it were a relative path.
+                    rendered.push_str(&format!(" at path {path}"));
+                }
                 if let Some(mime) = &link.mime_type {
                     rendered.push_str(&format!(" ({mime})"));
                 }
@@ -778,6 +827,32 @@ mod tests {
     }
 
     #[test]
+    fn file_uris_become_paths_the_tools_can_open() {
+        assert_eq!(
+            file_uri_to_path("file:///workspace/src/config.rs").as_deref(),
+            Some("/workspace/src/config.rs")
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/workspace/a.txt").as_deref(),
+            Some("/workspace/a.txt")
+        );
+        // Percent-encoded paths decode, including a space and a UTF-8 sequence.
+        assert_eq!(
+            file_uri_to_path("file:///workspace/my%20notes%2Fdraft.md").as_deref(),
+            Some("/workspace/my notes/draft.md")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///tmp/%C3%A4.txt").as_deref(),
+            Some("/tmp/ä.txt")
+        );
+        // Not a local file: leave it alone.
+        assert_eq!(file_uri_to_path("https://example.com/x.rs"), None);
+        assert_eq!(file_uri_to_path("file://remotehost/etc/passwd"), None);
+        // A malformed escape survives rather than vanishing.
+        assert_eq!(file_uri_to_path("file:///tmp/100%.txt").as_deref(), Some("/tmp/100%.txt"));
+    }
+
+    #[test]
     fn renders_resource_links_instead_of_dropping_them() {
         let blocks = vec![
             ContentBlock::Text(TextContent::new("review this")),
@@ -789,9 +864,11 @@ mod tests {
         let text = extract_text(&blocks).unwrap();
         assert!(text.contains("review this"), "{text}");
         assert!(
-            text.contains("[resource: config.rs <file:///workspace/src/config.rs>]"),
+            text.contains("[resource: config.rs <file:///workspace/src/config.rs>"),
             "{text}"
         );
+        // A file:// link must also yield a path the read tools can open.
+        assert!(text.contains("at path /workspace/src/config.rs"), "{text}");
     }
 
     #[test]

@@ -138,8 +138,15 @@ pub async fn fetch_url(
         };
 
         let text = if content_type.contains("html") {
-            // Parsing is pure CPU work; keep it off the async workers.
-            match tokio::task::spawn_blocking(move || html_to_text(&body)).await {
+            // Parsing is pure CPU work; keep it off the async workers, and do
+            // not wait for it after the caller has cancelled.
+            let parse = tokio::task::spawn_blocking(move || html_to_text(&body));
+            let parsed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ToolOutcome::err("fetch cancelled"),
+                parsed = parse => parsed,
+            };
+            match parsed {
                 Ok(text) => text,
                 Err(e) => return ToolOutcome::err(format!("extracting html text: {e}")),
             }
@@ -308,8 +315,9 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
         // 2001:0000::/23 IETF protocol assignments
         || (segments[0] == 0x2001 && segments[1] < 0x0200)
-        // 3fff::/20 documentation added in RFC 9637
-        || (segments[0] & 0xfff0) == 0x3ff0)
+        // 3fff::/20 documentation added in RFC 9637. That is the first 20
+        // bits: 3fff in the first segment, and the top nibble of the second.
+        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0))
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -327,6 +335,9 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         // 198.18.0.0/15 benchmarking
         || (octets[0] == 198 && (18..20).contains(&octets[1]))
+        // 0.0.0.0/8 "this network": only the exact zero address is caught by
+        // is_unspecified, so the whole block has to be named.
+        || octets[0] == 0
         // 240.0.0.0/4 reserved
         || octets[0] >= 240;
     !private
@@ -482,7 +493,12 @@ fn decode_entities(text: &str) -> String {
     while let Some(position) = rest.find('&') {
         out.push_str(&rest[..position]);
         let tail = &rest[position..];
-        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
+        // Search only as far as an entity name can reach. `tail.find(';')`
+        // scans the whole remaining document for every `&`, which is quadratic
+        // on text that is mostly ampersands.
+        const ENTITY_WINDOW: usize = 11;
+        let window = &tail[..tail.len().min(ENTITY_WINDOW)];
+        let Some(end) = window.find(';').filter(|end| *end > 1) else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -621,8 +637,10 @@ mod tests {
 
     #[tokio::test]
     async fn allowlist_does_not_bypass_the_private_address_check() {
-        let mut config = BrowserConfig::default();
-        config.allowed_domains = vec!["localhost".into()];
+        let config = BrowserConfig {
+            allowed_domains: vec!["localhost".into()],
+            ..BrowserConfig::default()
+        };
         // Explicitly allowlisted, but still loopback: refused anyway.
         let url = reqwest::Url::parse("http://localhost:8080/").unwrap();
         let error = check_target(&url, &config).await.unwrap_err();
@@ -707,6 +725,28 @@ mod tests {
         // A tag name that merely starts with the skipped name is not the closing tag.
         assert_eq!(find_closing_tag("</scripts>x</script>", "script"), Some(20));
         assert_eq!(find_closing_tag("</SCRIPT >x", "script"), Some(10));
+    }
+
+    #[test]
+    fn many_ampersands_decode_in_linear_time() {
+        // Each `&` used to scan the rest of the document for a `;`, which is
+        // quadratic: 2 MB of entities was ~20 seconds.
+        // `&amp;` decodes to `&`, so the output still contains ampersands and
+        // each one is re-examined. What matters is that the scan never walks the
+        // remaining document for a `;` that is not there.
+        let text = "&amp;".repeat(200_000);
+        let started = std::time::Instant::now();
+        let decoded = decode_entities(&text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "too slow");
+        assert_eq!(decoded.len(), 200_000);
+
+        // Bare ampersands with no entity anywhere are the worst case for the
+        // old scan: none of them has a terminating `;`.
+        let bare = "&".repeat(200_000);
+        let started = std::time::Instant::now();
+        let decoded = decode_entities(&bare);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "too slow");
+        assert_eq!(decoded, bare);
     }
 
     #[test]

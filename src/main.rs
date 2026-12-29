@@ -303,7 +303,12 @@ subagent_depth = 2
 [console]
 # never | on_write_or_execute | always
 approval = "on_write_or_execute"
-allowlist = ["ls", "cat", "rg", "grep", "git status"]
+# Commands that skip approval. Deliberately empty: the line is handed to `sh`,
+# so anything here runs unattended, and prefix matching is not a safety
+# boundary. `rg --pre=./x` runs a program, and `cat` can read the read-only
+# toolchain under $HOME that is visible inside the sandbox. Add only commands
+# whose arguments cannot make them do more than their name suggests.
+allowlist = []
 # false runs commands inside a bubblewrap sandbox with no network at all.
 allow_network = false
 # timeout_secs = 120

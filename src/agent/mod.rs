@@ -16,6 +16,13 @@ use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
 use self::context::{Compaction, ConversationState, maybe_compact};
 
+/// How many tokens the summariser may use when the configuration does not say.
+///
+/// A fixed cap can be consumed entirely by reasoning on some models, leaving no
+/// summary text and forcing the mechanical fallback, so this is deliberately
+/// generous rather than minimal.
+const SUMMARISER_MAX_TOKENS: u32 = 3000;
+
 /// Coarse classification used by clients to render tool activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCategory {
@@ -197,17 +204,26 @@ impl Agent {
             .estimated_tokens()
                 + serde_json::to_string(&tools).map(|json| json.len() / 4).unwrap_or(0);
 
+            // The summariser is a chat completion like any other: it must use
+            // this endpoint's token-limit field, or servers that reject
+            // `max_tokens` would silently fall back to the mechanical digest.
+            let summariser = context::SummariserSettings {
+                max_tokens_field: self.config.llm.max_tokens_field.as_str(),
+                max_tokens: self.config.llm.max_tokens.unwrap_or(SUMMARISER_MAX_TOKENS),
+                temperature: self.config.llm.temperature,
+            };
             match maybe_compact(
                 state,
                 limits,
                 &self.llm,
                 &self.config.llm.model,
                 overhead,
+                summariser,
                 cancel,
             )
             .await
             {
-                Ok(Compaction::NotNeeded) => {}
+                Ok(Compaction::NotNeeded) | Ok(Compaction::Cancelled) => {}
                 Ok(Compaction::Compacted { dropped, summary_len }) => {
                     tracing::info!(dropped, summary_len, "compacted context");
                     sink.compacted(dropped, summary_len);
@@ -220,11 +236,18 @@ impl Agent {
 
             let request = self.build_request(state, registry, tools);
 
+            // The client has already seen these deltas. A retry after this point
+            // would replay them, so overflow recovery is only safe while nothing
+            // was emitted.
+            let mut emitted = false;
             let mut streamed = self
                 .llm
-                .stream(&request, cancel, &mut |event| match event {
-                    LlmEvent::Text(delta) => sink.text(&delta),
-                    LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
+                .stream(&request, cancel, &mut |event| {
+                    emitted = true;
+                    match event {
+                        LlmEvent::Text(delta) => sink.text(&delta),
+                        LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
+                    }
                 })
                 .await;
 
@@ -239,6 +262,14 @@ impl Agent {
                     Err(error) => error,
                     Ok(_) => unreachable!("checked above"),
                 };
+                if emitted {
+                    // Part of the answer is already on the client's screen;
+                    // replaying the turn after compaction would duplicate it.
+                    return Err(error.context(
+                        "context overflow after output had started; not retrying, because the \
+                         partial answer was already sent",
+                    ));
+                }
                 tracing::warn!(%error, "context overflow reported by the endpoint; compacting and retrying");
                 let harder = Limits {
                     compact_threshold: 0.0,
@@ -251,6 +282,7 @@ impl Agent {
                     &self.llm,
                     &self.config.llm.model,
                     overhead,
+                    summariser,
                     cancel,
                 )
                 .await
@@ -265,6 +297,15 @@ impl Agent {
                                 LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
                             })
                             .await;
+                    }
+                    // Cancelled while compacting: the user is ending the turn,
+                    // so report that rather than a context error.
+                    Ok(Compaction::Cancelled) => {
+                        return Ok(TurnResult {
+                            stop_reason: StopReason::Cancelled,
+                            text: last_text,
+                            iterations,
+                        });
                     }
                     Ok(Compaction::NotNeeded) => {
                         return Err(error.context(
@@ -333,19 +374,23 @@ impl Agent {
                 });
             }
 
-            for call in calls {
+            for (index, call) in calls.iter().enumerate() {
                 if cancel.is_cancelled() {
+                    // Every call the assistant message announced needs an
+                    // answer, or the transcript is malformed and strict
+                    // endpoints reject every later request in the session.
+                    answer_unexecuted(state, &calls[index..], "cancelled before it ran");
                     return Ok(TurnResult {
                         stop_reason: StopReason::Cancelled,
                         text: last_text,
                         iterations,
                     });
                 }
-                let view = describe_call(&call);
+                let view = describe_call(call);
                 sink.tool_started(&view);
 
                 let outcome = self
-                    .execute_call(&call, state, registry, approver.clone(), cancel, sink)
+                    .execute_call(call, state, registry, approver.clone(), cancel, sink)
                     .await;
                 sink.tool_finished(&view, &outcome);
 
@@ -354,7 +399,7 @@ impl Agent {
                 } else {
                     outcome.output
                 };
-                state.push(Message::tool_result(call.id, body));
+                state.push(Message::tool_result(call.id.clone(), body));
             }
         }
     }
@@ -704,6 +749,21 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// Human-readable summary of a tool call, used for the title shown in clients.
+/// Answers tool calls that will never run, so the message list stays valid.
+///
+/// An assistant message that announces calls must be followed by one result per
+/// call. Returning from the middle of a batch leaves the rest unanswered, and a
+/// strict endpoint then rejects every subsequent request in the session — the
+/// failure surfaces much later than its cause.
+fn answer_unexecuted(state: &mut ConversationState, calls: &[crate::llm::ToolCall], reason: &str) {
+    for call in calls {
+        state.push(Message::tool_result(
+            call.id.clone(),
+            format!("[not run] {} was {reason}", call.function.name),
+        ));
+    }
+}
+
 fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
     let raw_input: Value = serde_json::from_str(&call.function.arguments)
         .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));

@@ -34,11 +34,16 @@ enum Sandbox {
 /// Builds the bubblewrap invocation that contains a command.
 ///
 /// The mount plan is the security boundary: system paths are read-only, the
-/// workspace roots are writable, `$HOME` is not mounted at all, and `/tmp` and
-/// `/run` are fresh tmpfs mounts so host sockets (Docker, the session D-Bus
-/// bus) are unreachable. `--unshare-all` drops the network unless the
-/// configuration allows it. Commands are confined to the workspace because
-/// nothing else writable exists.
+/// workspace roots are the only writable host content, `$HOME` is bound
+/// **read-only** (so a toolchain there works and secrets there stay readable
+/// but never writable), and `/tmp` and `/run` are fresh tmpfs mounts so host
+/// sockets (Docker, the session D-Bus bus) are unreachable. `--unshare-all`
+/// drops the network unless the configuration allows it. Commands are confined
+/// to the workspace because nothing else writable exists.
+///
+/// Order matters: `$HOME` is bound before the workspace roots, because a later
+/// bind over a path wins and a read-only home covering the workspace would make
+/// every write to the project fail.
 async fn sandbox_prefix(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Result<Sandbox, String> {
     if !bwrap_available().await {
         return Ok(Sandbox::BubblewrapMissing);
@@ -553,7 +558,7 @@ mod fail_closed_tests {
 
         // The read-only home must be bound before the workspace.
         let find = |needle: &str| plan.iter().position(|arg| arg == needle);
-        if let Some(home_index) = find(&home.to_string_lossy().to_string()) {
+        if let Some(home_index) = find(home.to_string_lossy().as_ref()) {
             let is_ro_bind = plan.get(home_index.wrapping_sub(1)).is_some_and(|a| a == "--ro-bind");
             if is_ro_bind {
                 let workspace_index = plan

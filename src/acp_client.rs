@@ -193,8 +193,8 @@ pub async fn delegate(
         },
     };
 
-    // Take the process with the connection.
-    drop(run);
+    // Take the process with the connection: cancelling or timing out the
+    // select drops the connection, and the child goes with it.
     let _ = child.kill().await;
     let _ = child.wait().await;
 
