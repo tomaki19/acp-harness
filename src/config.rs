@@ -1,0 +1,303 @@
+//! Configuration: defaults, TOML file, and environment overrides.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Root configuration for the harness.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub llm: LlmConfig,
+    pub limits: Limits,
+    pub console: ConsoleConfig,
+    pub browser: BrowserConfig,
+    pub workspace: WorkspaceConfig,
+}
+
+/// An OpenAI-protocol compatible chat completions endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Base URL *including* the API prefix, e.g. `http://127.0.0.1:13305/v1`.
+    pub base_url: String,
+    pub model: String,
+    /// Sent as `Authorization: Bearer <key>` when present. Optional: local
+    /// servers usually do not need one.
+    pub api_key: Option<String>,
+    /// Sampling temperature. `None` omits it, which OpenAI reasoning models
+    /// require because they reject any value but their default.
+    pub temperature: Option<f32>,
+    /// Output token limit. Sent under `max_tokens_field`.
+    pub max_tokens: Option<u32>,
+    /// Name of the request field carrying `max_tokens`. Older and local servers
+    /// use `max_tokens`; OpenAI reasoning models want `max_completion_tokens`.
+    pub max_tokens_field: String,
+    /// Whether to send `reasoning_content` back in history. Some endpoints
+    /// reject an assistant message that carries it.
+    pub echo_reasoning: bool,
+    /// Total request time, including body streaming. Prefer `read_timeout_secs`
+    /// for slow local models.
+    pub request_timeout_secs: u64,
+    /// Maximum gap between streamed chunks before the connection is abandoned.
+    pub read_timeout_secs: u64,
+    /// Attempts for a transient failure (429, 5xx, dropped connection) before
+    /// any output has been emitted.
+    pub max_retries: usize,
+    /// Extra headers, e.g. for gateways that need routing hints.
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        // Defaults match a stock local Lemonade server.
+        Self {
+            base_url: "http://127.0.0.1:13305/v1".into(),
+            model: "Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL".into(),
+            api_key: None,
+            // `None` by default: TOML cannot express "omit", and inheritance
+            // means a file cannot unset a non-default value. A file that wants
+            // sampling sets `temperature = 0.2`.
+            temperature: None,
+            max_tokens: None,
+            max_tokens_field: "max_tokens".into(),
+            echo_reasoning: true,
+            request_timeout_secs: 3600,
+            read_timeout_secs: 120,
+            max_retries: 3,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Context and iteration budgets. These are what keep a long-horizon run alive.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Maximum tool-calling iterations in a single prompt turn.
+    pub max_iterations: usize,
+    /// Total context window of the model, in tokens.
+    pub context_budget: usize,
+    /// Compact once estimated usage exceeds this fraction of `context_budget`.
+    pub compact_threshold: f32,
+    /// Messages preserved verbatim at the tail when compacting.
+    pub keep_recent_messages: usize,
+    /// Per-tool-result cap, in bytes, before truncation.
+    pub max_tool_output_bytes: usize,
+    /// Wall-clock cap for a single shell command.
+    pub command_timeout_secs: u64,
+    /// How deep `task` subagents may nest. 0 disables delegation.
+    pub subagent_depth: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_iterations: 80,
+            context_budget: 131_072,
+            compact_threshold: 0.65,
+            keep_recent_messages: 10,
+            max_tool_output_bytes: 32 * 1024,
+            command_timeout_secs: 120,
+            subagent_depth: 2,
+        }
+    }
+}
+
+/// When a tool may run without asking the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Never ask. Intended for tests only.
+    Never,
+    /// Ask for every mutating or executing operation.
+    #[default]
+    OnWriteOrExecute,
+    /// Ask for everything, including reads and fetches.
+    Always,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsoleConfig {
+    pub approval: ApprovalPolicy,
+    /// Commands that skip approval, matched as an exact command plus plain
+    /// arguments. Deliberately empty by default: anything on this list runs
+    /// without a prompt, and a command line passed to `sh` cannot be made safe
+    /// by prefix matching alone. Add entries only for side-effect-free
+    /// commands you would be comfortable running unattended.
+    pub allowlist: Vec<String>,
+    /// When false (the default) commands run inside a bubblewrap sandbox with
+    /// every namespace unshared, so they have no network at all.
+    pub allow_network: bool,
+    /// Wall-clock cap for a single command; falls back to `limits.command_timeout_secs`.
+    pub timeout_secs: Option<u64>,
+    /// How long to wait for the user to answer an approval prompt. On timeout
+    /// the action is refused, so a turn cannot hang forever on a client that
+    /// never replies.
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        Self {
+            approval: ApprovalPolicy::OnWriteOrExecute,
+            allowlist: Vec::new(),
+            allow_network: false,
+            timeout_secs: None,
+            approval_timeout_secs: 600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserConfig {
+    pub enabled: bool,
+    /// Host suffixes allowed as targets. Empty means "any public host".
+    pub allowed_domains: Vec<String>,
+    pub max_bytes: usize,
+    pub timeout_secs: u64,
+    /// Allow requests to loopback/private ranges. Off blocks SSRF by default.
+    pub allow_private_networks: bool,
+    pub user_agent: String,
+    pub max_redirects: usize,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_domains: Vec::new(),
+            max_bytes: 2 * 1024 * 1024,
+            timeout_secs: 30,
+            allow_private_networks: false,
+            user_agent: concat!("acp-harness/", env!("CARGO_PKG_VERSION")).into(),
+            max_redirects: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    /// Extra roots that tools may touch beyond the session cwd.
+    pub extra_roots: Vec<PathBuf>,
+}
+
+impl Config {
+    /// Default config file location: `$XDG_CONFIG_HOME/acp-harness/config.toml`.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+            .map(|d| d.join("acp-harness").join("config.toml"))
+    }
+
+    /// Load from an explicit path, else the default path, else built-in defaults.
+    /// Environment variables always win over the file.
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let mut config = match explicit {
+            Some(path) => Self::from_file(path)?,
+            None => match Self::default_path() {
+                Some(path) if path.exists() => Self::from_file(&path)?,
+                _ => Self::default(),
+            },
+        };
+        config.apply_env()?;
+        Ok(config)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    fn apply_env(&mut self) -> Result<()> {
+        if let Ok(v) = std::env::var("HARNESS_BASE_URL") {
+            self.llm.base_url = v;
+        }
+        if let Ok(v) = std::env::var("HARNESS_MODEL") {
+            self.llm.model = v;
+        }
+        if let Ok(v) = std::env::var("HARNESS_API_KEY") {
+            // An explicitly empty value means "no key".
+            self.llm.api_key = Some(v).filter(|s| !s.trim().is_empty());
+        }
+        if let Ok(v) = std::env::var("HARNESS_ALLOW_NETWORK") {
+            self.console.allow_network = parse_bool("HARNESS_ALLOW_NETWORK", &v)?;
+        }
+        if let Ok(v) = std::env::var("HARNESS_CONTEXT_BUDGET") {
+            self.limits.context_budget = v
+                .parse()
+                .with_context(|| "HARNESS_CONTEXT_BUDGET must be an integer")?;
+        }
+        if let Ok(v) = std::env::var("HARNESS_MAX_ITERATIONS") {
+            self.limits.max_iterations = v
+                .parse()
+                .with_context(|| "HARNESS_MAX_ITERATIONS must be an integer")?;
+        }
+        Ok(())
+    }
+
+    /// The chat completions URL derived from `llm.base_url`.
+    pub fn completions_url(&self) -> String {
+        format!("{}/chat/completions", self.llm.base_url.trim_end_matches('/'))
+    }
+
+    pub fn models_url(&self) -> String {
+        format!("{}/models", self.llm.base_url.trim_end_matches('/'))
+    }
+}
+
+fn parse_bool(name: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => anyhow::bail!("{name} must be a boolean, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_url_normalises_trailing_slash() {
+        let mut cfg = Config::default();
+        cfg.llm.base_url = "http://localhost:1234/v1/".into();
+        assert_eq!(cfg.completions_url(), "http://localhost:1234/v1/chat/completions");
+    }
+
+    #[test]
+    fn parses_partial_toml_with_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [llm]
+            base_url = "http://localhost:8080/v1"
+            model = "local-model"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.llm.model, "local-model");
+        assert_eq!(cfg.llm.api_key, None);
+        // untouched sections keep their defaults
+        assert_eq!(cfg.limits.max_iterations, 80);
+        assert!(!cfg.console.allow_network);
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        let err = toml::from_str::<Config>(
+            r#"
+            [llm]
+            model = "x"
+            not_a_field = 1
+            "#,
+        );
+        assert!(err.is_err());
+    }
+}

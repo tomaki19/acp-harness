@@ -1,0 +1,525 @@
+//! HTTP client for OpenAI-protocol chat completions.
+//!
+//! Only the subset this harness needs: streaming chat completions, a
+//! non-streaming call for summarisation, and a model listing for diagnostics.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::LlmConfig;
+use crate::llm::types::{AssistantTurn, ChatChunk, ChatRequest, TurnAccumulator};
+
+/// Incremental model output, delivered while the response streams in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmEvent {
+    /// Visible assistant text.
+    Text(String),
+    /// Reasoning tokens, when the server exposes them.
+    Reasoning(String),
+}
+
+pub struct LlmClient {
+    http: reqwest::Client,
+    config: LlmConfig,
+}
+
+impl LlmClient {
+    pub fn new(config: &LlmConfig) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(config.request_timeout_secs))
+            .read_timeout(Duration::from_secs(config.read_timeout_secs))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self { http, config: config.clone() })
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'))
+    }
+
+    fn decorate(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let mut builder = builder;
+        if let Some(key) = &self.config.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        for (name, value) in &self.config.extra_headers {
+            builder = builder.header(name, value);
+        }
+        builder
+    }
+
+    /// Names of models the endpoint reports. Used at startup for a clear error
+    /// when the configured model is missing.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let response = self
+            .decorate(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("GET {url} returned {status}: {}", truncate(&body, 500));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).context("parsing /models response")?;
+        Ok(parsed
+            .get("data")
+            .and_then(|data| data.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// One blocking completion. Used for compaction summaries, where streaming
+    /// would only add noise.
+    pub async fn complete(&self, request: &ChatRequest) -> Result<AssistantTurn> {
+        let mut request = request.clone();
+        request.stream = false;
+        let response = self
+            .decorate(self.http.post(self.endpoint()))
+            .json(&request)
+            .send()
+            .await
+            .with_context(|| format!("POST {}", self.endpoint()))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("chat completion failed with {status}: {}", truncate(&body, 800));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).context("parsing completion response")?;
+        let message = value
+            .pointer("/choices/0/message")
+            .context("completion response had no choices[0].message")?;
+
+        let mut turn = AssistantTurn::default();
+        turn.content = message
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .to_string();
+        turn.reasoning = message
+            .get("reasoning_content")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .to_string();
+        turn.finish_reason = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(|r| r.as_str())
+            .map(str::to_owned);
+        if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+            for call in calls {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default();
+                let arguments = call
+                    .pointer("/function/arguments")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("{}");
+                turn.tool_calls.push(crate::llm::types::ToolCall {
+                    id: call.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string(),
+                    kind: "function".into(),
+                    function: crate::llm::types::FunctionCall {
+                        name: name.to_string(),
+                        arguments: arguments.to_string(),
+                    },
+                });
+            }
+        }
+        Ok(turn)
+    }
+
+    /// Streams a chat completion, invoking `on_event` as tokens arrive.
+    ///
+    /// Cancelling `cancel` aborts the request and returns whatever was
+    /// accumulated; the caller decides whether that is a partial turn.
+    pub async fn stream(
+        &self,
+        request: &ChatRequest,
+        cancel: &CancellationToken,
+        on_event: &mut (dyn FnMut(LlmEvent) + Send),
+    ) -> Result<AssistantTurn> {
+        let mut request = request.clone();
+        request.stream = true;
+
+        // Retries are only safe before anything has been emitted: once the
+        // client has seen tokens, restarting would duplicate them.
+        let mut attempt = 0usize;
+        let mut emitted = false;
+        loop {
+            attempt += 1;
+            match self
+                .stream_once(&request, cancel, on_event, &mut emitted)
+                .await
+            {
+                Ok(turn) => return Ok(turn),
+                Err(error) => {
+                    let retryable = !emitted
+                        && attempt <= self.config.max_retries
+                        && is_retryable(&error);
+                    if !retryable {
+                        return Err(error);
+                    }
+                    let delay = backoff(attempt);
+                    tracing::warn!(
+                        %error,
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "retrying chat completion"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// One attempt. `emitted` records whether the caller has seen output.
+    async fn stream_once(
+        &self,
+        request: &ChatRequest,
+        cancel: &CancellationToken,
+        on_event: &mut (dyn FnMut(LlmEvent) + Send),
+        emitted: &mut bool,
+    ) -> Result<AssistantTurn> {
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = self.decorate(self.http.post(self.endpoint())).json(request).send() => {
+                result.with_context(|| format!("POST {}", self.endpoint()))?
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let body = response.text().await.unwrap_or_default();
+            let mut error = anyhow::anyhow!(
+                "chat completion failed with {status}: {}",
+                truncate(&body, 800)
+            );
+            if let Some(seconds) = retry_after {
+                error = error.context(format!("retry after {seconds}s"));
+            }
+            // Stash the status so `is_retryable` can inspect it.
+            return Err(wrap(error, status.is_server_error() || status.as_u16() == 429));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut accumulator = TurnAccumulator::default();
+        let mut saw_done = false;
+        let mut saw_finish = false;
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled()),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else { break };
+            let chunk = chunk.context("reading response stream")?;
+            buffer.extend_from_slice(&chunk);
+
+            // SSE frames are separated by a blank line.
+            while let Some(position) = find_frame_end(&buffer) {
+                let frame: Vec<u8> = buffer.drain(..position).collect();
+                // Drop the separator itself.
+                let consumed = if buffer.starts_with(b"\r\n") {
+                    2
+                } else if buffer.starts_with(b"\n") {
+                    1
+                } else {
+                    0
+                };
+                buffer.drain(..consumed);
+
+                let text = String::from_utf8_lossy(&frame);
+                match handle_frame(&text, &mut accumulator, on_event, emitted)? {
+                    FrameOutcome::Done => saw_done = true,
+                    FrameOutcome::Finished => saw_finish = true,
+                    FrameOutcome::Continue => {}
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+
+        // A stream that ended without a terminator is a truncated answer, not
+        // a finished one.
+        if !saw_done && !saw_finish {
+            if !(*emitted) {
+                return Err(wrap(
+                    anyhow::anyhow!("stream ended before any output"),
+                    true,
+                ));
+            }
+            tracing::warn!("stream ended without a finish_reason or [DONE] marker");
+        }
+
+        Ok(accumulator.finish())
+    }
+}
+
+/// Marks an error as worth retrying (transport failure, 429, or 5xx).
+///
+/// The marker travels in the anyhow context chain, so the original error and
+/// its message survive for the caller.
+struct Transient;
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TRANSIENT_MARKER)
+    }
+}
+
+impl std::fmt::Debug for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+fn wrap(error: anyhow::Error, transient: bool) -> anyhow::Error {
+    if transient { error.context(Transient) } else { error }
+}
+
+const TRANSIENT_MARKER: &str = "__harness_transient__";
+
+fn is_retryable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.to_string() == TRANSIENT_MARKER)
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_request())
+}
+
+fn backoff(attempt: usize) -> std::time::Duration {
+    // 0.5s, 1s, 2s, 4s ... capped.
+    let millis = 500u64.saturating_mul(1u64 << attempt.min(5).saturating_sub(1));
+    std::time::Duration::from_millis(millis.min(8_000))
+}
+
+/// Error marker meaning "the caller cancelled". Distinguished so callers do not
+/// report it as a failure.
+pub const CANCELLED: &str = "__harness_cancelled__";
+
+fn cancelled() -> anyhow::Error {
+    anyhow::anyhow!(CANCELLED)
+}
+
+/// Yields the offset just past a `\n\n` or `\r\n\r\n` frame terminator.
+fn find_frame_end(buffer: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index + 1 < buffer.len() {
+        if buffer[index] == b'\n' && buffer[index + 1] == b'\n' {
+            return Some(index + 2);
+        }
+        if index + 3 < buffer.len()
+            && &buffer[index..index + 4] == b"\r\n\r\n"
+        {
+            return Some(index + 4);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// What a frame told us about the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameOutcome {
+    Continue,
+    /// `[DONE]` was received.
+    Done,
+    /// A `finish_reason` was seen; the stream should end shortly.
+    Finished,
+}
+
+/// Handles one SSE frame.
+fn handle_frame(
+    frame: &str,
+    accumulator: &mut TurnAccumulator,
+    on_event: &mut (dyn FnMut(LlmEvent) + Send),
+    emitted: &mut bool,
+) -> Result<FrameOutcome> {
+    let mut outcome = FrameOutcome::Continue;
+    for line in frame.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            // Comment / keepalive (`: ping`).
+            continue;
+        }
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            return Ok(FrameOutcome::Done);
+        }
+        if payload.is_empty() {
+            continue;
+        }
+        // Some servers report mid-stream failures as a data payload.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+            && value.get("error").is_some()
+        {
+            bail!(
+                "endpoint reported an error mid-stream: {}",
+                truncate(&value["error"].to_string(), 500)
+            );
+        }
+        let chunk: ChatChunk = match serde_json::from_str(payload) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                // A malformed chunk should not kill a long run; log and move on.
+                tracing::warn!(%error, payload = truncate(payload, 200), "skipping malformed stream chunk");
+                continue;
+            }
+        };
+        for choice in &chunk.choices {
+            if let Some(reasoning) = &choice.delta.reasoning_content
+                && !reasoning.is_empty()
+            {
+                *emitted = true;
+                on_event(LlmEvent::Reasoning(reasoning.clone()));
+            }
+            if let Some(content) = &choice.delta.content
+                && !content.is_empty()
+            {
+                *emitted = true;
+                on_event(LlmEvent::Text(content.clone()));
+            }
+            if choice.finish_reason.is_some() {
+                outcome = FrameOutcome::Finished;
+            }
+        }
+        accumulator.apply(chunk);
+    }
+    Ok(outcome)
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes total)", &text[..end], text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_end_handles_lf_and_crlf() {
+        assert_eq!(find_frame_end(b"data: a\n\ndata: b"), Some(9));
+        assert_eq!(find_frame_end(b"data: a\r\n\r\ndata: b"), Some(11));
+        assert_eq!(find_frame_end(b"no terminator"), None);
+    }
+
+    #[test]
+    fn frame_with_only_comments_is_ignored() {
+        let mut acc = TurnAccumulator::default();
+        let mut events = Vec::new();
+        let mut emitted = false;
+        let outcome = handle_frame(": ping\n", &mut acc, &mut |e| events.push(e), &mut emitted).unwrap();
+        assert_eq!(outcome, FrameOutcome::Continue);
+        assert!(events.is_empty());
+        assert!(!emitted);
+    }
+
+    #[test]
+    fn done_marker_terminates() {
+        let mut acc = TurnAccumulator::default();
+        let mut events = Vec::new();
+        let mut emitted = false;
+        assert_eq!(
+            handle_frame("data: [DONE]\n", &mut acc, &mut |e| events.push(e), &mut emitted).unwrap(),
+            FrameOutcome::Done
+        );
+    }
+
+    #[test]
+    fn text_and_reasoning_are_emitted_and_marked() {
+        let mut acc = TurnAccumulator::default();
+        let mut events = Vec::new();
+        let mut emitted = false;
+        let outcome = handle_frame(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"reasoning_content\":\"hm\"}}]}",
+            &mut acc,
+            &mut |e| events.push(e),
+            &mut emitted,
+        )
+        .unwrap();
+        assert_eq!(outcome, FrameOutcome::Continue);
+        assert!(emitted, "output must be visible to the retry guard");
+        assert_eq!(events, vec![LlmEvent::Reasoning("hm".into()), LlmEvent::Text("hi".into())]);
+        assert_eq!(acc.finish().content, "hi");
+    }
+
+    #[test]
+    fn finish_reason_marks_the_stream_finished() {
+        let mut acc = TurnAccumulator::default();
+        let mut events = Vec::new();
+        let mut emitted = false;
+        let outcome = handle_frame(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+            &mut acc,
+            &mut |e| events.push(e),
+            &mut emitted,
+        )
+        .unwrap();
+        assert_eq!(outcome, FrameOutcome::Finished);
+    }
+
+    #[test]
+    fn mid_stream_error_payload_is_an_error_not_an_empty_chunk() {
+        let mut acc = TurnAccumulator::default();
+        let mut events = Vec::new();
+        let mut emitted = false;
+        let error = handle_frame(
+            "data: {\"error\":{\"message\":\"overloaded\"}}",
+            &mut acc,
+            &mut |e| events.push(e),
+            &mut emitted,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("overloaded"), "{error}");
+    }
+
+    #[test]
+    fn transient_errors_are_flagged() {
+        let transient = wrap(anyhow::anyhow!("boom"), true);
+        assert!(is_retryable(&transient));
+        let permanent = wrap(anyhow::anyhow!("bad request"), false);
+        assert!(!is_retryable(&permanent));
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(backoff(1).as_millis(), 500);
+        assert_eq!(backoff(2).as_millis(), 1000);
+        assert_eq!(backoff(3).as_millis(), 2000);
+        assert!(backoff(30).as_millis() <= 8_000);
+    }
+}

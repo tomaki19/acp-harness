@@ -1,0 +1,21 @@
+//! A local, sandboxed AI agent harness.
+//!
+//! Layering, top to bottom:
+//!
+//! * [`acp`] — Agent Client Protocol transport. Knows nothing about how a turn
+//!   is produced, only how to carry one.
+//! * [`agent`] — the loop: model turn, tool execution, context upkeep
+//!   (compaction and externalised notes).
+//! * [`tools`] — filesystem, console, and browser capabilities.
+//! * [`policy`] — path containment and approval rules.
+//! * [`llm`] — an OpenAI-protocol client, streaming or blocking.
+//! * [`config`] — defaults, TOML, environment overrides.
+
+pub mod acp;
+pub mod agent;
+pub mod config;
+pub mod llm;
+pub mod policy;
+pub mod tools;
+
+pub use config::Config;

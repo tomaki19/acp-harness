@@ -1,0 +1,573 @@
+//! The tool surface: filesystem, console, and browser.
+//!
+//! Tools never act on their own authority. Each call routes through
+//! [`Workspace`] for path containment and through [`Approver`] when the
+//! configured policy requires consent.
+
+pub mod browser;
+pub mod fs;
+pub mod shell;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{ApprovalPolicy, Config};
+use crate::llm::ToolDefinition;
+use crate::policy::{Action, Workspace, command_allowlisted, needs_approval};
+
+/// Result of a tool call, as fed back to the model.
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+}
+
+impl ToolOutcome {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self { output: output.into(), is_error: false }
+    }
+
+    pub fn err(output: impl Into<String>) -> Self {
+        Self { output: output.into(), is_error: true }
+    }
+
+    /// Clamps output so one chatty command cannot blow the context window.
+    pub fn clamp(mut self, max_bytes: usize) -> Self {
+        if self.output.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !self.output.is_char_boundary(end) {
+                end -= 1;
+            }
+            let omitted = self.output.len() - end;
+            self.output.truncate(end);
+            self.output
+                .push_str(&format!("\n… [truncated {omitted} bytes of tool output]"));
+        }
+        self
+    }
+}
+
+/// A request for the user's consent.
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub action: Action,
+    /// The id of the tool call being approved, so a client can attach the
+    /// prompt to the call it already announced. Empty for non-model actions.
+    pub tool_call_id: String,
+    /// Short summary, e.g. `Run: cargo test`.
+    pub title: String,
+    /// Full details for the confirmation prompt.
+    pub detail: Value,
+}
+
+/// What the user decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Reject(String),
+}
+
+/// Asks a human whether an action may proceed.
+///
+/// Implemented over ACP (`session/request_permission`) for the editor path and
+/// trivially for tests.
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn approve(&self, request: &ApprovalRequest) -> Decision;
+}
+
+/// Approves everything. Only for tests and for `--yolo`.
+pub struct AutoApprover(pub bool);
+
+#[async_trait]
+impl Approver for AutoApprover {
+    async fn approve(&self, _request: &ApprovalRequest) -> Decision {
+        if self.0 { Decision::Allow } else { Decision::Reject("auto-denied".into()) }
+    }
+}
+
+/// Tools bound to one session's workspace and policy.
+pub struct ToolRegistry {
+    workspace: Workspace,
+    config: Arc<Config>,
+    approver: Arc<dyn Approver>,
+    http: reqwest::Client,
+    /// Nesting level of the agent using this registry. 0 is the top level.
+    depth: usize,
+}
+
+impl ToolRegistry {
+    pub fn new(
+        workspace: Workspace,
+        config: Arc<Config>,
+        approver: Arc<dyn Approver>,
+        depth: usize,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(config.browser.timeout_secs))
+            .user_agent(config.browser.user_agent.clone())
+            .build()?;
+        Ok(Self { workspace, config, approver, http, depth })
+    }
+
+    /// Nesting level of the agent using this registry.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Registry for a `task` subagent: one level deeper, same workspace and
+    /// approver. Delegation disappears once the configured depth is reached.
+    pub fn for_subagent(&self) -> Result<Self> {
+        Self::new(self.workspace.clone(), self.config.clone(), self.approver.clone(), self.depth + 1)
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Tools advertised to the model, filtered by configuration.
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut tools = vec![
+            ToolDefinition::new(
+                "read_file",
+                "Read a UTF-8 text file from the workspace. Returns the content and total line count. Use offset and limit to page through large files.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path relative to the workspace root." },
+                        "offset": { "type": "integer", "description": "0-based line to start at." },
+                        "limit": { "type": "integer", "description": "Maximum number of lines to return." }
+                    },
+                    "required": ["path"]
+                }),
+            ),
+            ToolDefinition::new(
+                "write_file",
+                "Create or overwrite a file with exact content. Parent directories are created as needed.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }),
+            ),
+            ToolDefinition::new(
+                "edit_file",
+                "Replace an exact string in a file. The old_string must match exactly once unless replace_all is true. Prefer this over rewriting whole files.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }),
+            ),
+            ToolDefinition::new(
+                "list_dir",
+                "List directory entries with type and size. Set recursive to walk subdirectories.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Defaults to the workspace root." },
+                        "recursive": { "type": "boolean" }
+                    }
+                }),
+            ),
+            ToolDefinition::new(
+                "search_files",
+                "Search file contents with a regular expression. Returns path:line:match. Skips .git, node_modules, and target.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Rust regex syntax." },
+                        "path": { "type": "string", "description": "Directory to search. Defaults to the workspace root." },
+                        "max_results": { "type": "integer" }
+                    },
+                    "required": ["pattern"]
+                }),
+            ),
+            ToolDefinition::new(
+                "remove_path",
+                "Delete a file or directory tree. Requires confirmation.",
+                json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            ),
+            ToolDefinition::new(
+                "run_command",
+                "Run a shell command in the workspace. Network access is disabled unless configured. Returns exit code, stdout, and stderr.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command line, executed with sh -c." },
+                        "cwd": { "type": "string", "description": "Working directory inside the workspace." },
+                        "timeout_secs": { "type": "integer" }
+                    },
+                    "required": ["command"]
+                }),
+            ),
+            ToolDefinition::new(
+                "update_notes",
+                "Replace your persistent working notes. These notes survive context compaction, so record decisions, file locations, and open questions here. Keep them dense.",
+                json!({
+                    "type": "object",
+                    "properties": { "content": { "type": "string" } },
+                    "required": ["content"]
+                }),
+            ),
+        ];
+
+        if self.config.browser.enabled {
+            tools.push(ToolDefinition::new(
+                "fetch_url",
+                "Fetch an http(s) URL and return it as plain text. HTML is stripped of markup. Used for documentation and reference material.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "max_bytes": { "type": "integer" }
+                    },
+                    "required": ["url"]
+                }),
+            ));
+        }
+
+        if self.depth < self.config.limits.subagent_depth {
+            tools.push(ToolDefinition::new(
+                "task",
+                "Delegate a self-contained subtask to a fresh subagent with its own context. Returns only the subagent's final answer, so use it to keep bulk exploration out of your own context. Be specific about what to find or produce.",
+                json!({
+                    "type": "object",
+                    "properties": { "prompt": { "type": "string" } },
+                    "required": ["prompt"]
+                }),
+            ));
+        }
+
+        tools
+    }
+
+    /// Executes a tool by name.
+    ///
+    /// `notes` is handled by the agent loop, which owns conversation state, so
+    /// reaching it here is a programming error rather than a model error.
+    pub async fn execute(
+        &self,
+        name: &str,
+        args: &Value,
+        tool_call_id: &str,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let limit = self.config.limits.max_tool_output_bytes;
+        // Readers still pass through the gate: under `Always` every tool asks, and
+    // that is what stops an injected instruction from reading a workspace
+    // secret and sending it out in a fetch_url query string.
+        for (action, summary) in read_gate_targets(name, args) {
+            if let Some(reason) = self
+                .gate(action, tool_call_id, summary, args.clone(), true)
+                .await
+            {
+                return ToolOutcome::err(format!("rejected by user: {reason}"));
+            }
+        }
+
+        let outcome = match name {
+            "read_file" => fs::read_file(&self.workspace, args).await,
+            "write_file" => self.write_file(args, tool_call_id).await,
+            "edit_file" => self.edit_file(args, tool_call_id).await,
+            "list_dir" => fs::list_dir(&self.workspace, args).await,
+            "search_files" => fs::search_files(&self.workspace, args, cancel).await,
+            "remove_path" => self.remove_path(args, tool_call_id).await,
+            "run_command" => self.run_command(args, tool_call_id, cancel).await,
+            "fetch_url" => {
+                browser::fetch_url(&self.http, &self.config.browser, args, cancel).await
+            }
+            "update_notes" | "task" => {
+                ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
+            }
+            other => ToolOutcome::err(format!("unknown tool {other:?}")),
+        };
+        outcome.clamp(limit)
+    }
+
+    /// Applies the approval policy. Returns the rejection reason when denied.
+    async fn gate(
+        &self,
+        action: Action,
+        tool_call_id: &str,
+        title: String,
+        detail: Value,
+        allowlisted: bool,
+    ) -> Option<String> {
+        let policy: ApprovalPolicy = self.config.console.approval;
+        if !needs_approval(policy, action, allowlisted) {
+            return None;
+        }
+        let request = ApprovalRequest {
+            action,
+            tool_call_id: tool_call_id.to_string(),
+            title,
+            detail,
+        };
+        match self.approver.approve(&request).await {
+            Decision::Allow => None,
+            Decision::Reject(reason) => Some(reason),
+        }
+    }
+
+    async fn write_file(&self, args: &Value, tool_call_id: &str) -> ToolOutcome {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: path");
+        };
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: content");
+        };
+        let resolved = match self.workspace.resolve(path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
+        let bytes = content.len();
+        if let Some(reason) = self
+            .gate(
+                Action::Write,
+                tool_call_id,
+                format!("Write {path} ({bytes} bytes)"),
+                json!({ "path": path, "bytes": bytes }),
+                false,
+            )
+            .await
+        {
+            return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+        if let Some(parent) = resolved.parent()
+            && let Err(e) = tokio::fs::create_dir_all(parent).await
+        {
+            return ToolOutcome::err(format!("creating {}: {e}", parent.display()));
+        }
+        match tokio::fs::write(&resolved, content).await {
+            Ok(()) => ToolOutcome::ok(format!("wrote {bytes} bytes to {path}")),
+            Err(e) => ToolOutcome::err(format!("writing {path}: {e}")),
+        }
+    }
+
+    async fn edit_file(&self, args: &Value, tool_call_id: &str) -> ToolOutcome {
+        let (Some(path), Some(old), Some(new)) = (
+            args.get("path").and_then(Value::as_str),
+            args.get("old_string").and_then(Value::as_str),
+            args.get("new_string").and_then(Value::as_str),
+        ) else {
+            return ToolOutcome::err("edit_file requires path, old_string, and new_string");
+        };
+        let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+        if old.is_empty() {
+            return ToolOutcome::err("old_string must not be empty");
+        }
+        let resolved = match self.workspace.resolve(path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
+        let original = match tokio::fs::read_to_string(&resolved).await {
+            Ok(text) => text,
+            Err(e) => return ToolOutcome::err(format!("reading {path}: {e}")),
+        };
+        let occurrences = original.matches(old).count();
+        match occurrences {
+            0 => return ToolOutcome::err(format!("old_string not found in {path}")),
+            1 => {}
+            n if replace_all => {
+                tracing::debug!(n, "replacing all occurrences");
+            }
+            n => {
+                return ToolOutcome::err(format!(
+                    "old_string occurs {n} times in {path}; add surrounding context or set replace_all"
+                ));
+            }
+        }
+        if let Some(reason) = self
+            .gate(
+                Action::Write,
+                tool_call_id,
+                format!("Edit {path} ({occurrences} replacement(s))"),
+                json!({ "path": path, "occurrences": occurrences }),
+                false,
+            )
+            .await
+        {
+            return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+        let updated = if replace_all {
+            original.replace(old, new)
+        } else {
+            original.replacen(old, new, 1)
+        };
+        match tokio::fs::write(&resolved, updated).await {
+            Ok(()) => ToolOutcome::ok(format!("edited {path} ({occurrences} replacement(s))")),
+            Err(e) => ToolOutcome::err(format!("writing {path}: {e}")),
+        }
+    }
+
+    async fn remove_path(&self, args: &Value, tool_call_id: &str) -> ToolOutcome {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: path");
+        };
+        // Deleting must act on the name the user was shown, not on what a
+        // symlink points at: `resolve` canonicalises, so resolving first would
+        // make "Delete link" remove the linked tree instead.
+        let resolved = match self.workspace.resolve_for_unlink(path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
+
+        if self.workspace.roots().iter().any(|root| root == &resolved) {
+            return ToolOutcome::err("refusing to delete a workspace root");
+        }
+        // Refuse to delete anything that contains a workspace root.
+        if self.workspace.roots().iter().any(|root| root.starts_with(&resolved)) {
+            return ToolOutcome::err(format!(
+                "refusing to delete {path}: it contains a workspace root"
+            ));
+        }
+
+        if let Some(reason) = self
+            .gate(
+                Action::Delete,
+                tool_call_id,
+                format!("Delete {path}"),
+                json!({ "path": path }),
+                false,
+            )
+            .await
+        {
+            return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+
+        // lstat, so a symlink is unlinked rather than followed.
+        let metadata = match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(e) => return ToolOutcome::err(format!("inspecting {path}: {e}")),
+        };
+        let is_dir = metadata.is_dir();
+        let result = if is_dir {
+            tokio::fs::remove_dir_all(&resolved).await
+        } else {
+            tokio::fs::remove_file(&resolved).await
+        };
+        match result {
+            Ok(()) => ToolOutcome::ok(format!("deleted {path}")),
+            Err(e) => ToolOutcome::err(format!("deleting {path}: {e}")),
+        }
+    }
+
+    async fn run_command(
+        &self,
+        args: &Value,
+        tool_call_id: &str,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let Some(command) = args.get("command").and_then(Value::as_str) else {
+            return ToolOutcome::err("missing required argument: command");
+        };
+        let cwd = match args.get("cwd").and_then(Value::as_str) {
+            Some(dir) => match self.workspace.resolve(dir) {
+                Ok(p) => p,
+                Err(e) => return ToolOutcome::err(e.to_string()),
+            },
+            None => self.workspace.primary().to_path_buf(),
+        };
+        if !cwd.is_dir() {
+            return ToolOutcome::err(format!("cwd {} is not a directory", cwd.display()));
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.config.console.timeout_secs.unwrap_or(self.config.limits.command_timeout_secs))
+            .clamp(1, 3600);
+
+        let allowlisted = command_allowlisted(&self.config.console.allowlist, command);
+        if let Some(reason) = self
+            .gate(
+                Action::Execute,
+                tool_call_id,
+                format!("Run: {command}"),
+                json!({ "command": command, "cwd": cwd.display().to_string() }),
+                allowlisted,
+            )
+            .await
+        {
+            return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+
+        shell::run_command(
+            command,
+            &cwd,
+            self.workspace.roots(),
+            timeout_secs,
+            self.config.console.allow_network,
+            cancel,
+        )
+        .await
+    }
+}
+
+/// Which read-only tools need a gate entry, and how to describe them.
+///
+/// These never require approval under `OnWriteOrExecute`; they are listed so
+/// that `Always` really does mean always.
+fn read_gate_targets(name: &str, args: &Value) -> Vec<(Action, String)> {
+    match name {
+        "read_file" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![(Action::Read, format!("Read {path}"))])
+            .unwrap_or_default(),
+        "list_dir" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            vec![(Action::Read, format!("List {path}"))]
+        }
+        "search_files" => {
+            let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            vec![(Action::Search, format!("Search for {pattern:?}"))]
+        }
+        "fetch_url" => args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|url| vec![(Action::Fetch, format!("Fetch {url}"))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_respects_utf8_boundaries() {
+        let out = ToolOutcome::ok("äöü".repeat(100)).clamp(10);
+        assert!(out.output.is_char_boundary(out.output.find('\n').unwrap()));
+        assert!(out.output.contains("truncated"));
+    }
+
+    #[test]
+    fn clamp_leaves_short_output_alone() {
+        let out = ToolOutcome::ok("short").clamp(1024);
+        assert_eq!(out.output, "short");
+    }
+}

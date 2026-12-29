@@ -1,0 +1,52 @@
+[package]
+name = "acp-harness"
+version = "0.1.0"
+edition = "2024"
+description = "A local, sandboxed AI agent harness speaking the Agent Client Protocol"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "acp-harness"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+    "charset",
+    "http2",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "time",
+    "io-util",
+    "sync",
+    "net",
+    "fs",
+] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"

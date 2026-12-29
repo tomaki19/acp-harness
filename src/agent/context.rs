@@ -1,0 +1,312 @@
+//! Conversation state and context management.
+//!
+//! Two mechanisms keep a long run alive inside a fixed context window:
+//!
+//! * **externalised context** — the agent's notes live outside the message
+//!   list and are re-injected into the system prompt, so compaction never
+//!   loses them;
+//! * **compaction** — once estimated usage crosses the threshold, older
+//!   messages are summarised into a single summary block and dropped.
+
+use anyhow::Result;
+
+use crate::config::Limits;
+use crate::llm::{ChatRequest, LlmClient, Message};
+
+/// Everything a session accumulates.
+#[derive(Debug, Default)]
+pub struct ConversationState {
+    pub messages: Vec<Message>,
+    /// Dense notes the agent maintains for itself. Survives compaction.
+    pub notes: Option<String>,
+    /// Rolling summary of messages that were compacted away.
+    pub summary: Option<String>,
+    /// Number of prompt turns served, for diagnostics.
+    pub turns: usize,
+}
+
+impl ConversationState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Rough token usage of the message history.
+    pub fn estimated_tokens(&self) -> usize {
+        self.messages.iter().map(Message::estimated_tokens).sum::<usize>()
+            + self.notes.as_ref().map_or(0, |n| n.len() / 4)
+            + self.summary.as_ref().map_or(0, |s| s.len() / 4)
+    }
+
+    pub fn push(&mut self, message: Message) {
+        self.messages.push(message);
+    }
+
+    /// Drops everything. Used when a client starts a fresh session.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Outcome of a compaction attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Compaction {
+    /// Nothing to do.
+    NotNeeded,
+    /// Messages were folded into the summary.
+    Compacted { dropped: usize, summary_len: usize },
+}
+
+/// Compacts `state` when it exceeds the configured threshold.
+pub async fn maybe_compact(
+    state: &mut ConversationState,
+    limits: &Limits,
+    llm: &LlmClient,
+    model: &str,
+) -> Result<Compaction> {
+    let used = state.estimated_tokens();
+    let trigger = (limits.context_budget as f32 * limits.compact_threshold) as usize;
+    if used <= trigger {
+        return Ok(Compaction::NotNeeded);
+    }
+
+    let keep = limits.keep_recent_messages.max(2);
+    let split = safe_split_index(&state.messages, keep);
+    if split == 0 {
+        return Ok(Compaction::NotNeeded);
+    }
+
+    let dropped: Vec<Message> = state.messages.drain(..split).collect();
+    let dropped_count = dropped.len();
+
+    let summary = match summarise(llm, model, &dropped, state.summary.as_deref()).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            // Never lose the run because the summariser failed: fall back to a
+            // mechanical digest and keep going.
+            tracing::warn!(%error, "summarisation failed; using mechanical digest");
+            mechanical_digest(&dropped, state.summary.as_deref())
+        }
+    };
+
+    state.summary = Some(summary.clone());
+    Ok(Compaction::Compacted { dropped: dropped_count, summary_len: summary.len() })
+}
+
+/// Index at which the tail may be kept without orphaning a tool result.
+///
+/// A `tool` message is only meaningful next to the assistant message that
+/// requested it, so the boundary never lands inside a tool exchange.
+fn safe_split_index(messages: &[Message], keep: usize) -> usize {
+    if messages.len() <= keep {
+        return 0;
+    }
+    let mut index = messages.len() - keep;
+    while index > 0 && messages[index].role == "tool" {
+        index -= 1;
+    }
+    // If the message at the boundary is an assistant turn that issued tool
+    // calls, its results are still ahead of us; step back once more.
+    while index > 0 {
+        let message = &messages[index];
+        let issues_calls = message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty());
+        if message.role == "assistant" && issues_calls {
+            index -= 1;
+            while index > 0 && messages[index].role == "tool" {
+                index -= 1;
+            }
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+async fn summarise(
+    llm: &LlmClient,
+    model: &str,
+    dropped: &[Message],
+    previous: Option<&str>,
+) -> Result<String> {
+    let mut transcript = String::new();
+    for message in dropped {
+        transcript.push_str(&render_for_summary(message));
+        transcript.push('\n');
+    }
+
+    let mut instruction = String::from(
+        "You are compacting the transcript of an autonomous coding agent so it can keep working \
+         without the original messages.\n\nProduce a dense handover note with these sections:\n\
+         ## Goal\n## Decisions and findings\n## Files and symbols touched\n## Commands and results \
+         that matter\n## Open questions and next steps\n\nKeep concrete identifiers, paths, and \
+         error text verbatim. Omit pleasantries and anything the agent can re-derive. Write for \
+         the agent itself, in the second person.",
+    );
+    if let Some(previous) = previous {
+        instruction.push_str(&format!(
+            "\n\nAn earlier summary already exists; merge it into your note:\n<previous_summary>\n{previous}\n</previous_summary>"
+        ));
+    }
+
+    let request = ChatRequest {
+        model: model.to_string(),
+        messages: vec![
+            Message::system(instruction),
+            Message::user(format!("<transcript>\n{transcript}\n</transcript>")),
+        ],
+        tools: Vec::new(),
+        stream: false,
+        temperature: Some(0.0),
+        token_limit: Some(crate::llm::TokenLimit::named("max_tokens", 1500)),
+    };
+    let turn = llm.complete(&request).await?;
+    let text = turn.content.trim().to_string();
+    if text.is_empty() {
+        anyhow::bail!("summariser returned no text");
+    }
+    Ok(text)
+}
+
+fn render_for_summary(message: &Message) -> String {
+    let mut out = format!("{}:", message.role);
+    if let Some(content) = &message.content
+        && !content.trim().is_empty()
+    {
+        out.push_str(&format!("\n{}", truncate(content, 4000)));
+    }
+    if let Some(calls) = &message.tool_calls {
+        for call in calls {
+            out.push_str(&format!(
+                "\n[called {} {}]",
+                call.function.name,
+                truncate(&call.function.arguments, 500)
+            ));
+        }
+    }
+    if let Some(id) = &message.tool_call_id {
+        out.push_str(&format!("\n[result for {id}]"));
+    }
+    out
+}
+
+fn mechanical_digest(dropped: &[Message], previous: Option<&str>) -> String {
+    let mut out = String::from("## Goal\n(see earlier summary)\n\n## Digest\n");
+    if let Some(previous) = previous {
+        out.push_str(previous);
+        out.push_str("\n\n");
+    }
+    for message in dropped {
+        match message.role.as_str() {
+            "assistant" => {
+                if let Some(content) = &message.content
+                    && !content.trim().is_empty()
+                {
+                    out.push_str(&format!("- said: {}\n", truncate(content, 300)));
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        out.push_str(&format!(
+                            "- ran {} {}\n",
+                            call.function.name,
+                            truncate(&call.function.arguments, 200)
+                        ));
+                    }
+                }
+            }
+            "user" => {
+                if let Some(content) = &message.content {
+                    out.push_str(&format!("- asked: {}\n", truncate(content, 300)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{FunctionCall, ToolCall};
+
+    fn assistant_with_calls(id: &str) -> Message {
+        Message {
+            role: "assistant".into(),
+            content: Some(String::new()),
+            tool_calls: Some(vec![ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall { name: "read_file".into(), arguments: "{}".into() },
+            }]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn split_never_orphans_a_tool_result() {
+        // user, assistant(tool_calls), tool, assistant
+        let messages = vec![
+            Message::user("question"),
+            assistant_with_calls("c1"),
+            Message::tool_result("c1", "output"),
+            Message::assistant("answer"),
+        ];
+        // keep=2 would land on the tool result; it must move back.
+        let index = safe_split_index(&messages, 2);
+        assert!(index <= 1, "index {index}");
+        assert_ne!(messages[index].role, "tool");
+    }
+
+    #[test]
+    fn split_of_short_history_is_zero() {
+        let messages = vec![Message::user("a")];
+        assert_eq!(safe_split_index(&messages, 10), 0);
+    }
+
+    #[test]
+    fn split_keeps_plain_tail() {
+        let messages = vec![
+            Message::user("a"),
+            Message::assistant("b"),
+            Message::user("c"),
+            Message::assistant("d"),
+        ];
+        assert_eq!(safe_split_index(&messages, 2), 2);
+    }
+
+    #[test]
+    fn mechanical_digest_includes_tool_activity() {
+        let digest = mechanical_digest(
+            &[Message::user("do it"), assistant_with_calls("c9")],
+            Some("earlier"),
+        );
+        assert!(digest.contains("do it"));
+        assert!(digest.contains("read_file"));
+        assert!(digest.contains("earlier"));
+    }
+
+    #[tokio::test]
+    async fn no_compaction_below_threshold() {
+        let mut state = ConversationState::new();
+        state.push(Message::user("hi"));
+        let limits = Limits { context_budget: 100_000, ..Limits::default() };
+        // A client that would fail if called.
+        let llm = LlmClient::new(&crate::config::LlmConfig::default()).unwrap();
+        let result = maybe_compact(&mut state, &limits, &llm, "m").await.unwrap();
+        assert_eq!(result, Compaction::NotNeeded);
+        assert_eq!(state.messages.len(), 1);
+    }
+}

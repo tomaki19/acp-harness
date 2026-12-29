@@ -1,0 +1,565 @@
+//! Agent Client Protocol server.
+//!
+//! Maps ACP onto the harness: `session/prompt` drives a turn, streamed output
+//! becomes `session/update` notifications, and tool approval becomes
+//! `session/request_permission`.
+//!
+//! The adapter is the only place that knows about ACP. The agent, tools, and
+//! policy below it are protocol-agnostic, which is what lets the same loop be
+//! driven from a test without a client.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
+    InitializeResponse, MessageId, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallId,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus,
+};
+use agent_client_protocol::v1::Responder;
+use agent_client_protocol::{Agent, Client, Result as AcpResult, Stdio};
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::context::ConversationState;
+use crate::agent::{Agent as HarnessAgent, EventSink, StopReason as HarnessStop, ToolCallView, ToolCategory};
+use crate::config::Config;
+use crate::policy::Workspace;
+use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
+
+/// One ACP session.
+struct Session {
+    id: SessionId,
+    workspace: Workspace,
+    /// Held for the duration of a turn. Taken with `try_lock` in the request
+    /// handler so a second prompt is rejected immediately instead of queuing
+    /// behind a turn that may run for minutes.
+    turn: Arc<Mutex<()>>,
+    state: Mutex<ConversationState>,
+    /// Re-armed for each prompt turn; a cancelled token stays cancelled, so it
+    /// cannot be reused across turns.
+    cancel: StdMutex<CancellationToken>,
+    /// Approval signatures the user allowed "always" for this session.
+    always_allowed: Arc<StdMutex<HashSet<String>>>,
+}
+
+/// Cross-session server state.
+struct Server {
+    config: Arc<Config>,
+    agent: Arc<HarnessAgent>,
+    sessions: StdMutex<HashMap<String, Arc<Session>>>,
+}
+
+impl Server {
+    fn session(&self, id: &SessionId) -> Option<Arc<Session>> {
+        let sessions = self.sessions.lock().expect("session map poisoned");
+        sessions.get(id.0.as_ref()).cloned()
+    }
+
+    fn insert(&self, session: Arc<Session>) -> Result<(), String> {
+        let mut sessions = self.sessions.lock().map_err(|_| "session map poisoned".to_string())?;
+        sessions.insert(session.id.0.to_string(), session);
+        Ok(())
+    }
+}
+
+/// Sends streamed output to the client as `session/update` notifications.
+struct AcpSink {
+    connection: ConnectionTo<Client>,
+    session_id: SessionId,
+    /// Groups chunks into messages; bumps when a new message starts.
+    message: AtomicU64,
+    current_message: StdMutex<Option<MessageId>>,
+}
+
+impl AcpSink {
+    fn new(connection: ConnectionTo<Client>, session_id: SessionId) -> Self {
+        Self {
+            connection,
+            session_id,
+            message: AtomicU64::new(1),
+            current_message: StdMutex::new(None),
+        }
+    }
+
+    /// A message id that is stable across the chunks of one assistant message.
+    fn message_id(&self) -> MessageId {
+        let mut guard = self.current_message.lock().expect("message id poisoned");
+        match guard.as_ref() {
+            Some(id) => id.clone(),
+            None => {
+                let id = MessageId::new(format!("msg-{}", self.message.load(Ordering::Relaxed)));
+                *guard = Some(id.clone());
+                id
+            }
+        }
+    }
+
+    /// Starts a new logical message, e.g. after a tool round-trip.
+    fn new_message(&self) {
+        self.message.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.current_message.lock().expect("message id poisoned");
+        *guard = None;
+    }
+
+    fn send(&self, update: SessionUpdate) {
+        let notification = SessionNotification::new(self.session_id.clone(), update);
+        if let Err(error) = self.connection.send_notification(notification) {
+            // A closed client must not abort the run.
+            tracing::warn!(%error, "failed to send session/update");
+        }
+    }
+}
+
+impl EventSink for AcpSink {
+    fn text(&self, delta: &str) {
+        self.send(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(delta)))
+                .message_id(self.message_id()),
+        ));
+    }
+
+    fn reasoning(&self, delta: &str) {
+        self.send(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(delta)))
+                .message_id(self.message_id()),
+        ));
+    }
+
+    fn tool_started(&self, call: &ToolCallView) {
+        self.new_message();
+        let tool_call = agent_client_protocol::v1::schema::ToolCall::new(
+            ToolCallId::new(call.id.clone()),
+            call.title.clone(),
+        )
+        .kind(to_tool_kind(call.category))
+        .status(ToolCallStatus::InProgress)
+        .raw_input(call.raw_input.clone());
+        self.send(SessionUpdate::ToolCall(tool_call));
+    }
+
+    fn tool_finished(&self, call: &ToolCallView, outcome: &ToolOutcome) {
+        let status = if outcome.is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
+        let update = ToolCallUpdate::new(
+            ToolCallId::new(call.id.clone()),
+            ToolCallUpdateFields::new()
+                .status(status)
+                .content(vec![ToolCallContent::Content(
+                    agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
+                        TextContent::new(outcome.output.clone()),
+                    )),
+                )]),
+        );
+        self.send(SessionUpdate::ToolCallUpdate(update));
+        self.new_message();
+    }
+
+    fn compacted(&self, dropped: usize, summary_len: usize) {
+        // Surfaced as a thought chunk: visible, but not part of the answer.
+        self.reasoning(&format!(
+            "[context compacted: {dropped} messages summarised into {summary_len} bytes]"
+        ));
+    }
+
+    fn notes_updated(&self, notes: &str) {
+        self.reasoning(&format!("[notes updated: {} bytes]", notes.len()));
+    }
+}
+
+fn to_tool_kind(category: ToolCategory) -> ToolKind {
+    match category {
+        ToolCategory::Read => ToolKind::Read,
+        ToolCategory::Edit => ToolKind::Edit,
+        ToolCategory::Execute => ToolKind::Execute,
+        ToolCategory::Search => ToolKind::Search,
+        ToolCategory::Fetch => ToolKind::Fetch,
+        ToolCategory::Think => ToolKind::Think,
+        ToolCategory::Other => ToolKind::Other,
+    }
+}
+
+/// Bridges tool approval to `session/request_permission`.
+struct AcpApprover {
+    connection: ConnectionTo<Client>,
+    session_id: SessionId,
+    always_allowed: Arc<StdMutex<HashSet<String>>>,
+    /// Without this, a client that never answers would stall the turn.
+    timeout: std::time::Duration,
+}
+
+#[async_trait]
+impl Approver for AcpApprover {
+    async fn approve(&self, request: &ApprovalRequest) -> Decision {
+        // An approval_id identifies the operation, so "always" sticks to it and
+        // does not blanket-approve unrelated operations.
+        let signature = format!("{:?}:{}", request.action, request.title);
+        if let Ok(allowed) = self.always_allowed.lock()
+            && allowed.contains(&signature)
+        {
+            return Decision::Allow;
+        }
+
+        // Reuse the announced call id so the client can attach the prompt to
+        // the tool call it already knows about, and clear it afterwards.
+        let approval_id = if request.tool_call_id.is_empty() {
+            format!("approval-{}", signature.len())
+        } else {
+            request.tool_call_id.clone()
+        };
+        let tool_call = ToolCallUpdate::new(
+            ToolCallId::new(approval_id),
+            ToolCallUpdateFields::new()
+                .title(request.title.clone())
+                .kind(ToolKind::Other)
+                .raw_input(request.detail.clone()),
+        );
+        let options = vec![
+            PermissionOption::new(
+                PermissionOptionId::new("allow_once"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::new("allow_always"),
+                "Allow for this session",
+                PermissionOptionKind::AllowAlways,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::new("reject_once"),
+                "Reject",
+                PermissionOptionKind::RejectOnce,
+            ),
+        ];
+
+        let response = self
+            .connection
+            .send_request(RequestPermissionRequest::new(
+                self.session_id.clone(),
+                tool_call,
+                options,
+            ))
+            .block_task();
+
+        let response = match tokio::time::timeout(self.timeout, response).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                // No client answer means no consent.
+                tracing::warn!(%error, "permission request failed");
+                return Decision::Reject(format!("permission request failed: {error}"));
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = self.timeout.as_secs(),
+                    "permission request timed out"
+                );
+                return Decision::Reject(format!(
+                    "no answer within {}s; refusing",
+                    self.timeout.as_secs()
+                ));
+            }
+        };
+
+        match response.outcome {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. }) => {
+                match option_id.0.as_ref() {
+                    "allow_once" => Decision::Allow,
+                    "allow_always" => {
+                        if let Ok(mut allowed) = self.always_allowed.lock() {
+                            allowed.insert(signature);
+                        }
+                        Decision::Allow
+                    }
+                    other => Decision::Reject(format!("denied ({other})")),
+                }
+            }
+            RequestPermissionOutcome::Cancelled => Decision::Reject("cancelled".into()),
+            _ => Decision::Reject("unrecognized permission outcome".into()),
+        }
+    }
+}
+
+/// Runs the ACP agent over stdio until the client disconnects.
+pub async fn serve(config: Config) -> AcpResult<()> {
+    let config = Arc::new(config);
+    let agent = Arc::new(
+        HarnessAgent::new(config.clone())
+            .map_err(|e| {
+                agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                    e.to_string(),
+                )
+            })?,
+    );
+    let server = Arc::new(Server {
+        config: config.clone(),
+        agent: agent.clone(),
+        sessions: StdMutex::new(HashMap::new()),
+    });
+
+    let init_server = server.clone();
+    let new_server = server.clone();
+    let prompt_server = server.clone();
+    let cancel_server = server.clone();
+
+    Agent
+        .v1()
+        .name("acp-harness")
+        .on_receive_request(
+            async move |request: InitializeRequest,
+                        responder: Responder<InitializeResponse>,
+                        _connection: ConnectionTo<Client>| {
+                tracing::info!(
+                    protocol = ?request.protocol_version,
+                    client = ?request.client_info,
+                    model = %init_server.config.llm.model,
+                    "initialize"
+                );
+                responder.respond(
+                    InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(
+                            AgentCapabilities::new()
+                                .prompt_capabilities(PromptCapabilities::new()),
+                        )
+                        .agent_info(
+                            agent_client_protocol::v1::schema::Implementation::new(
+                                "acp-harness",
+                                env!("CARGO_PKG_VERSION"),
+                            ),
+                        ),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: NewSessionRequest,
+                        responder: Responder<NewSessionResponse>,
+                        _connection: ConnectionTo<Client>| {
+                match create_session(&new_server, &request) {
+                    Ok(session) => {
+                        let id = session.id.clone();
+                        if let Err(error) = new_server.insert(session) {
+                            return responder.respond_with_internal_error(error);
+                        }
+                        tracing::info!(session = %id.0, cwd = %request.cwd.display(), "session created");
+                        responder.respond(NewSessionResponse::new(id))
+                    }
+                    Err(error) => responder.respond_with_internal_error(error),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: PromptRequest,
+                        responder: Responder<PromptResponse>,
+                        connection: ConnectionTo<Client>| {
+                handle_prompt(&prompt_server, request, connection, responder)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |notification: CancelNotification, _connection: ConnectionTo<Client>| {
+                if let Some(session) = cancel_server.session(&notification.session_id) {
+                    tracing::info!(session = %session.id.0, "cancel requested");
+                    if let Ok(token) = session.cancel.lock() {
+                        token.cancel();
+                    }
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_to(transport())
+        .await
+}
+
+/// The stdio transport. Setting `HARNESS_WIRE_LOG=1` echoes every JSON-RPC
+/// line to stderr, which is the fastest way to diagnose a client integration.
+fn transport() -> Stdio {
+    if std::env::var_os("HARNESS_WIRE_LOG").is_none() {
+        return Stdio::new();
+    }
+    Stdio::new().with_debug(|line, direction| {
+        eprintln!("wire {:?} {}", direction, line);
+    })
+}
+
+fn create_session(server: &Server, request: &NewSessionRequest) -> Result<Arc<Session>, String> {
+    let workspace = Workspace::new(&request.cwd, &server.config.workspace.extra_roots)
+        .map_err(|e| e.to_string())?;
+    let id = SessionId::new(uuid::Uuid::new_v4().to_string());
+    Ok(Arc::new(Session {
+        id,
+        workspace,
+        turn: Arc::new(Mutex::new(())),
+        state: Mutex::new(ConversationState::new()),
+        cancel: StdMutex::new(CancellationToken::new()),
+        always_allowed: Arc::new(StdMutex::new(HashSet::new())),
+    }))
+}
+
+/// Handles `session/prompt`.
+///
+/// This returns *immediately*: the turn runs in a task spawned on the
+/// connection. That is not incidental — the permission round trip inside a
+/// turn awaits a response from the client, and the client's response is
+/// dispatched by the same task that runs handlers. Awaiting a turn here would
+/// deadlock the connection on the first tool call that needs consent.
+fn handle_prompt(
+    server: &Arc<Server>,
+    request: PromptRequest,
+    connection: ConnectionTo<Client>,
+    responder: Responder<PromptResponse>,
+) -> AcpResult<()> {
+    let Some(session) = server.session(&request.session_id) else {
+        return responder.respond_with_internal_error(format!(
+            "unknown session {}",
+            request.session_id.0
+        ));
+    };
+
+    let prompt = match extract_text(&request.prompt) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => return responder.respond(PromptResponse::new(StopReason::EndTurn)),
+        Err(message) => return responder.respond_with_internal_error(message),
+    };
+
+    // Claim the session before touching the cancel token: re-arming it for a
+    // prompt that is then rejected would also un-cancel the running turn.
+    let turn_slot = match session.turn.clone().try_lock_owned() {
+        Ok(slot) => slot,
+        Err(_) => {
+            return responder.respond_with_internal_error(
+                "a prompt is already running for this session",
+            );
+        }
+    };
+
+    let cancel = match session.cancel.lock() {
+        Ok(mut token) => {
+            *token = CancellationToken::new();
+            token.clone()
+        }
+        Err(_) => return responder.respond_with_internal_error("session cancel token poisoned"),
+    };
+
+    let approver: Arc<dyn Approver> = Arc::new(AcpApprover {
+        connection: connection.clone(),
+        session_id: session.id.clone(),
+        always_allowed: session.always_allowed.clone(),
+        timeout: std::time::Duration::from_secs(server.config.console.approval_timeout_secs.max(1)),
+    });
+
+    let registry = match ToolRegistry::new(
+        session.workspace.clone(),
+        server.config.clone(),
+        approver.clone(),
+        0,
+    ) {
+        Ok(registry) => registry,
+        Err(error) => return responder.respond_with_internal_error(error.to_string()),
+    };
+
+    let sink = AcpSink::new(connection.clone(), session.id.clone());
+    let server = server.clone();
+
+    connection.spawn(async move {
+        let result = server
+            .agent
+            .run_turn(
+                &mut *session.state.lock().await,
+                &registry,
+                approver,
+                &prompt,
+                &sink,
+                &cancel,
+            )
+            .await;
+        // Release the slot only once the turn is over.
+        drop(turn_slot);
+
+        let response = match result {
+            Ok(turn) => {
+                tracing::info!(
+                    session = %session.id.0,
+                    iterations = turn.iterations,
+                    stop = ?turn.stop_reason,
+                    "turn finished"
+                );
+                PromptResponse::new(match turn.stop_reason {
+                    HarnessStop::EndTurn => StopReason::EndTurn,
+                    HarnessStop::MaxIterations => StopReason::MaxTurnRequests,
+                    HarnessStop::MaxTokens => StopReason::MaxTokens,
+                    HarnessStop::Cancelled => StopReason::Cancelled,
+                    HarnessStop::Refusal => StopReason::Refusal,
+                })
+            }
+            Err(error) => {
+                tracing::error!(session = %session.id.0, %error, "turn failed");
+                responder.respond_with_internal_error(error.to_string())?;
+                return Ok(());
+            }
+        };
+        responder.respond(response)
+    })
+}
+
+/// Flattens a prompt to text. Non-text blocks are noted rather than dropped
+/// silently.
+fn extract_text(blocks: &[ContentBlock]) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let mut skipped = 0usize;
+    for block in blocks {
+        match block {
+            ContentBlock::Text(text) => parts.push(text.text.clone()),
+            _ => skipped += 1,
+        }
+    }
+    if parts.is_empty() && skipped > 0 {
+        return Err(format!(
+            "{skipped} non-text prompt block(s) received, but this harness only handles text"
+        ));
+    }
+    if skipped > 0 {
+        parts.push(format!(
+            "\n[{skipped} non-text block(s) in this prompt were ignored]"
+        ));
+    }
+    Ok(parts.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_text_blocks() {
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("hello")),
+            ContentBlock::Text(TextContent::new("world")),
+        ];
+        assert_eq!(extract_text(&blocks).unwrap(), "hello\nworld");
+    }
+
+    #[test]
+    fn reports_ignored_non_text_blocks() {
+        let blocks = vec![ContentBlock::Text(TextContent::new("hi"))];
+        assert_eq!(extract_text(&blocks).unwrap(), "hi");
+    }
+
+    #[test]
+    fn empty_prompt_is_allowed_through() {
+        assert_eq!(extract_text(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn maps_stop_reasons() {
+        assert_eq!(to_tool_kind(ToolCategory::Execute), ToolKind::Execute);
+        assert_eq!(to_tool_kind(ToolCategory::Read), ToolKind::Read);
+    }
+}

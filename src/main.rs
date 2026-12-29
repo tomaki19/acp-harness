@@ -1,0 +1,324 @@
+//! Command-line entry point.
+//!
+//! Default mode is the ACP server over stdio, which is what editors and tools
+//! like Paseo spawn. `--check` validates the endpoint and model before a client
+//! gets involved, and `--print-config` shows the effective configuration.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use acp_harness::Config;
+use acp_harness::llm::LlmClient;
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "acp-harness",
+    version,
+    about = "A local AI agent harness speaking the Agent Client Protocol",
+    long_about = None
+)]
+struct Cli {
+    /// Configuration file. Defaults to $XDG_CONFIG_HOME/acp-harness/config.toml.
+    #[arg(short, long, env = "HARNESS_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// OpenAI-compatible base URL, including the /v1 prefix.
+    #[arg(long, env = "HARNESS_BASE_URL", value_name = "URL")]
+    base_url: Option<String>,
+
+    /// Model name to request.
+    #[arg(long, env = "HARNESS_MODEL", value_name = "NAME")]
+    model: Option<String>,
+
+    /// Probe the endpoint and model, then exit.
+    #[arg(long)]
+    check: bool,
+
+    /// Print the effective configuration as TOML, then exit.
+    #[arg(long)]
+    print_config: bool,
+
+    /// Write a commented example config to the default path and exit.
+    #[arg(long)]
+    init_config: bool,
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("HARNESS_LOG")
+                .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        // stdout carries the ACP protocol; logs must never go there.
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+
+    let cli = Cli::parse();
+
+    if cli.init_config {
+        return write_example_config();
+    }
+
+    let mut config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("acp-harness: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Explicit flags win over file and environment.
+    if let Some(base_url) = cli.base_url {
+        config.llm.base_url = base_url;
+    }
+    if let Some(model) = cli.model {
+        config.llm.model = model;
+    }
+
+    if cli.print_config {
+        // Never print the secret: this output gets pasted into issues.
+        if config.llm.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+            config.llm.api_key = Some("<redacted>".into());
+        }
+        match toml::to_string_pretty(&config) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("acp-harness: rendering config: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("acp-harness: starting runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cli.check {
+        return runtime.block_on(check_endpoint(config));
+    }
+
+    let result = runtime.block_on(acp_harness::acp::serve(config));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("acp-harness: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Verifies the endpoint is reachable, the model exists, and tool calling
+/// round-trips. Run before blaming the agent for odd behaviour.
+async fn check_endpoint(config: Config) -> ExitCode {
+    println!("endpoint: {}", config.llm.base_url);
+    println!("model:    {}", config.llm.model);
+    println!(
+        "api key:  {}",
+        if config.llm.api_key.is_some() { "configured" } else { "none" }
+    );
+
+    let client = match LlmClient::new(&config.llm) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("client setup failed: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match client.list_models().await {
+        Ok(models) if models.is_empty() => {
+            println!("models:   endpoint reported none");
+        }
+        Ok(models) => {
+            println!("models:   {}", models.len());
+            if models.iter().any(|name| name == &config.llm.model) {
+                println!("model ok: {:?} is available", config.llm.model);
+            } else {
+                println!(
+                    "warning:  {:?} is not in the endpoint's model list",
+                    config.llm.model
+                );
+                for name in models.iter().take(10) {
+                    println!("          - {name}");
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("listing models failed: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    print!("streaming: ");
+    let request = acp_harness::llm::ChatRequest {
+        model: config.llm.model.clone(),
+        messages: vec![acp_harness::llm::Message::user("Reply with the single word: ready")],
+        tools: Vec::new(),
+        stream: true,
+        temperature: Some(0.0),
+        token_limit: Some(acp_harness::llm::TokenLimit::named(
+            &config.llm.max_tokens_field,
+            64,
+        )),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut chunks = 0usize;
+    let result = client
+        .stream(&request, &cancel, &mut |_event| chunks += 1)
+        .await;
+    match result {
+        Ok(turn) => {
+            println!("{chunks} chunks, finish={:?}", turn.finish_reason);
+            let text = turn.content.trim();
+            if !text.is_empty() {
+                println!("response: {}", text.lines().next().unwrap_or(""));
+            }
+        }
+        Err(error) => {
+            eprintln!("failed: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // Prove the endpoint actually emits tool calls, since the whole harness
+    // depends on that and some "OpenAI-compatible" servers do not.
+    print!("tool calling: ");
+    let probe = acp_harness::llm::ChatRequest {
+        model: config.llm.model.clone(),
+        messages: vec![acp_harness::llm::Message::user(
+            "Call the probe_echo tool with text set to \"ok\". Do not reply with text.",
+        )],
+        tools: vec![acp_harness::llm::ToolDefinition::new(
+            "probe_echo",
+            "Echo text back. Always use this tool.",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+        )],
+        stream: true,
+        temperature: Some(0.0),
+        token_limit: Some(acp_harness::llm::TokenLimit::named(
+            &config.llm.max_tokens_field,
+            128,
+        )),
+    };
+    match client.stream(&probe, &cancel, &mut |_event| {}).await {
+        Ok(turn) if turn.tool_calls.is_empty() => {
+            eprintln!("no tool calls returned; the model may not support them");
+            return ExitCode::FAILURE;
+        }
+        Ok(turn) => {
+            let call = &turn.tool_calls[0];
+            println!("{} {}", call.function.name, truncate_for_display(&call.function.arguments, 80));
+        }
+        Err(error) => {
+            eprintln!("failed: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!("\nendpoint check passed");
+    ExitCode::SUCCESS
+}
+
+fn truncate_for_display(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn write_example_config() -> ExitCode {
+    let Some(path) = Config::default_path() else {
+        eprintln!("acp-harness: cannot determine a config directory");
+        return ExitCode::FAILURE;
+    };
+    if path.exists() {
+        eprintln!("acp-harness: {} already exists; not overwriting", path.display());
+        return ExitCode::FAILURE;
+    }
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("acp-harness: creating {}: {error}", parent.display());
+        return ExitCode::FAILURE;
+    }
+    match std::fs::write(&path, EXAMPLE_CONFIG) {
+        Ok(()) => {
+            println!("wrote {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("acp-harness: writing {}: {error}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const EXAMPLE_CONFIG: &str = r#"# acp-harness configuration
+# Every field is optional; these are the defaults.
+
+[llm]
+# OpenAI-protocol base URL, including the version prefix.
+base_url = "http://127.0.0.1:13305/v1"
+model = "Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL"
+# Omit or leave unset for endpoints that do not authenticate.
+# api_key = "sk-..."
+# Unset by default: reasoning models reject a non-default temperature. Set only
+# if the model supports it.
+# temperature = 0.2
+# max_tokens = 4096
+# "max_tokens" for local servers, "max_completion_tokens" for OpenAI reasoning models.
+max_tokens_field = "max_tokens"
+# Some endpoints reject an assistant message carrying reasoning_content.
+echo_reasoning = true
+request_timeout_secs = 600
+
+[limits]
+max_iterations = 80
+# The model's real context window, in tokens.
+context_budget = 131072
+# Compact once usage passes this fraction of the budget.
+compact_threshold = 0.65
+keep_recent_messages = 10
+max_tool_output_bytes = 32768
+command_timeout_secs = 120
+# 0 disables the `task` subagent tool.
+subagent_depth = 2
+
+[console]
+# never | on_write_or_execute | always
+approval = "on_write_or_execute"
+allowlist = ["ls", "cat", "rg", "grep", "git status"]
+# false runs commands inside a bubblewrap sandbox with no network at all.
+allow_network = false
+# timeout_secs = 120
+
+[browser]
+enabled = true
+# Empty means "any public host".
+allowed_domains = []
+max_bytes = 2097152
+timeout_secs = 30
+# Keep false: this is what blocks requests to localhost and private ranges.
+allow_private_networks = false
+max_redirects = 5
+
+[workspace]
+# Additional directories tools may access, beyond the session cwd.
+extra_roots = []
+"#;
