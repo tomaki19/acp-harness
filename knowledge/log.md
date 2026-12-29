@@ -19,4 +19,8 @@
   [pitfalls](/pitfalls.md) and [build and test](/operations/build-and-test.md).
 * **Update**: Refreshed [state](/state.md), the module references, and
   [open questions](/operations/open-questions.md) to match the fixed code:
-  110 tests passing, one pre-existing clippy warning, live ACP turn verified.
+  110 tests passing, one pre-existing clippy warning, live ACP turn verified.* **Create**: Added `tests/acp_integration.rs` — a hermetic integration suite
+  that drives the real binary over ACP stdio against a scripted endpoint,
+  covering approval, cancel, replay, and overflow recovery.
+* **Update**: `research` now folds duplicate branch answers; noted in
+  [shapes](/shapes.md) and [agent](/modules/agent.md).

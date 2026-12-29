@@ -3,7 +3,7 @@ type: Open Questions
 title: Open questions
 description: Unresolved decisions and weak spots that a future contributor should look at before adding features.
 tags: [open-questions, roadmap]
-timestamp: 2026-12-29T17:49:17Z
+timestamp: 2026-12-29T18:26:00Z
 ---
 
 # Security
@@ -45,9 +45,10 @@ messages 1-40" would let a later turn ask for detail.
 in common; everything must pass through the parent's context. A shared workspace
 convention (or a small shared file) would let them divide labour better.
 
-**`research` does not deduplicate or rank.** It concatenates excerpts from each
-branch. Two branches arriving at the same fact are reported twice, and a weak
-branch counts as much as a strong one.
+~~**`research` does not deduplicate or rank.**~~ Dedup is done: identical
+(normalised) branch answers fold into a pointer to the first branch. Ranking
+remains open — a weak branch still counts as much as a strong one, and
+near-duplicates with different wording are not caught.
 
 **Delegation is off by default with no discovery.** `delegate.peers` is an explicit
 list. There is no way for the harness to find ACP agents already running on the
@@ -69,15 +70,13 @@ cancellation arriving while the user is deciding — is worth a dedicated test.
 
 # Operations
 
-**No integration test suite.** `scripts/acp_smoke.py` is a single scenario. An
-in-process ACP client covering approval, cancel mid-turn, two concurrent sessions,
-and `session/load` replay would catch the class of bug the deadlock belonged to.
-This is the highest-value remaining gap: every blocking bug found so far was a
-wiring bug, not an algorithm bug.
-
-**No mock OpenAI endpoint.** The overflow and cancellation paths are now careful —
-one retry, none after output, cancelled compaction reported as cancelled — and only
-unit tests guard them. A small mock server would test the loop end to end.
+~~**No integration test suite.**~~ Done: `tests/acp_integration.rs` drives the
+real binary over ACP stdio against a scripted OpenAI-protocol endpoint
+(`tests/common/mod.rs`), hermetically. Covered: a full prompt → tool call →
+permission → file → second turn round trip; cancel mid-command; `session/load`
+replay in a fresh process; and overflow → forced compaction → retry, asserting
+the summariser request went out non-streaming. Every blocking bug so far was a
+wiring bug, which is exactly what this suite exercises.
 
 **Two clippy warnings are tolerated, not resolved:** `src/agent/mod.rs:436`
 (complex `Pin` type) and `src/llm/client.rs:120` (field reassignment). Both are

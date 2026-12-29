@@ -3,7 +3,7 @@ type: Project State
 title: Current state
 description: Branch, commit, test status, and what remains open, as of the last knowledge-base update.
 tags: [status, handover]
-timestamp: 2026-12-29T17:49:17Z
+timestamp: 2026-12-29T18:26:00Z
 ---
 
 # Where the work stands
@@ -14,7 +14,7 @@ timestamp: 2026-12-29T17:49:17Z
 | Latest commit | `c8b9cf7` — "Fix the remaining review findings" |
 | Before that | `e8f89c9` (six blocking review findings), `5fd3958` (gap-closing pass + knowledge base), `f734aa2`, `12e07e8` |
 | Uncommitted | nothing except a pre-existing, unrelated `.ignore` from the `graft` tooling |
-| Tests | 110 passing, 0 failing |
+| Tests | 111 unit + 4 integration, 0 failing |
 | Clippy | one pre-existing warning (`src/llm/client.rs:120`, field reassignment) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back |
 
@@ -47,7 +47,9 @@ Three findings only showed up in environments the tests could not reach:
 
 # What is genuinely left
 
-Nothing blocking. These are the honest limits, not defects:
+Nothing blocking. The integration suite now exists (`tests/acp_integration.rs`,
+hermetic: the real binary against a scripted endpoint), and research folds
+duplicate branch answers. The honest limits that remain:
 
 - **Time-of-check/time-of-use is narrowed, not closed.** A race between
   `verify_unchanged` and the syscall is still possible. Closing it needs
@@ -57,19 +59,17 @@ Nothing blocking. These are the honest limits, not defects:
   and the reason the SSRF guard and workspace roots carry weight.
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is one scenario.** A single-process ACP client covering
-  approval, cancel mid-turn, two concurrent sessions, and `session/load` replay
-  would catch the class of bug the permission deadlock belonged to. Nothing like
-  it exists yet.
+- **Integration coverage is four scenarios**, not exhaustive: no two concurrent
+  sessions yet, and no image or audio prompt path. Extending
+  `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 
 # Suggestions for the next pass
 
-1. **Add the missing integration tests.** This is the highest-value gap. Every
-   blocking bug found so far was a wiring bug, not an algorithm bug.
+1. **Extend the integration suite**: two concurrent sessions, a prompt that
+   mixes tool calls with text, and a denial (rather than approval) of a
+   permission request mid-turn.
 2. **Directory-handle filesystem access**, which would let `verify_unchanged`
    stop being a narrow race window and become a real capability.
-3. **A mock OpenAI endpoint** for the overflow and cancellation paths. The
-   retry logic is now careful, and only unit tests guard it.
 
 # If you are picking this up
 

@@ -3,7 +3,7 @@ type: Runbook
 title: Build and test
 description: The commands that build, test, and exercise the harness end to end, including the environment quirk that breaks every build without it.
 tags: [runbook, build, test]
-timestamp: 2026-12-29T17:49:17Z
+timestamp: 2026-12-29T18:26:00Z
 ---
 
 # The one environment quirk
@@ -36,10 +36,23 @@ Expected: `Finished dev profile`. The binary is `target/debug/acp-harness`.
 cargo test
 ```
 
-Expected: **110 passed, 0 failed** (as of the last update; see
+Expected: **111 passed, 0 failed** (as of the last update; see
 [state](/state.md)). Includes sandbox containment, path containment, clamping,
 IPv6 filtering, closing-tag matching, compaction boundaries, and SSE frame
 parsing.
+
+# Integration tests
+
+```sh
+cargo test --test acp_integration
+```
+
+Expected: **4 passed, 0 failed**, in about a second, with **no live model**: the
+suite spawns the real binary and drives it over ACP stdio against a scripted
+OpenAI-protocol endpoint (`tests/common/mod.rs`). It covers the wiring that the
+two worst bugs hid in — permission approval mid-turn, cancellation of a running
+command, `session/load` replay after a restart, and the overflow → compact →
+retry recovery. Extend this suite first when adding protocol-facing behaviour.
 
 Running a subset while iterating:
 

@@ -663,6 +663,13 @@ impl Agent {
         }
         results.sort_by_key(|(position, _, _)| *position);
 
+        // Branches that answer the same thing are presented once. Without
+        // this, two branches reaching one conclusion read as two findings, and
+        // the model over-weights whatever was investigated twice.
+        let mut seen: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut duplicates = 0usize;
+
         let mut report = String::new();
         let mut failures = 0usize;
         for (index, (_, question, outcome)) in results.iter().enumerate() {
@@ -673,7 +680,11 @@ impl Agent {
                     if text.is_empty() {
                         failures += 1;
                         report.push_str("(no answer)\n");
+                    } else if let Some(&first) = seen.get(&normalise_answer(text)) {
+                        duplicates += 1;
+                        report.push_str(&format!("(duplicate of branch {}'s answer)\n", first + 1));
                     } else {
+                        seen.insert(normalise_answer(text), index);
                         report.push_str(&truncate_chars(text, excerpt));
                         report.push('\n');
                     }
@@ -695,6 +706,11 @@ impl Agent {
                 String::new()
             }
         );
+        let header = if duplicates > 0 {
+            format!("{header} {duplicates} answer(s) duplicated another branch and were folded.")
+        } else {
+            header
+        };
         let combined = format!("{header}\n{report}");
 
         // Partial answers are still useful, but the caller must know they are
@@ -762,6 +778,12 @@ fn answer_unexecuted(state: &mut ConversationState, calls: &[crate::llm::ToolCal
             format!("[not run] {} was {reason}", call.function.name),
         ));
     }
+}
+
+/// Two branch answers are the same finding when they differ only in case and
+/// whitespace.
+fn normalise_answer(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
@@ -839,5 +861,19 @@ mod tests {
         let view = describe_call(&call);
         assert_eq!(view.category, ToolCategory::Other);
         assert_eq!(view.title, "Delegate subtask");
+    }
+
+    #[test]
+    fn identical_branch_answers_are_folded() {
+        // Two branches that reached the same conclusion read as one finding,
+        // whatever case or spacing differences their prose has.
+        assert_eq!(
+            normalise_answer("The build\n uses  GCC 12."),
+            normalise_answer("the build uses gcc 12.")
+        );
+        assert_ne!(
+            normalise_answer("branch one says this"),
+            normalise_answer("branch two says that")
+        );
     }
 }

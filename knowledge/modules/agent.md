@@ -4,7 +4,7 @@ title: agent module
 description: The turn loop — model calls, tool dispatch, context compaction, notes, subagent delegation, peer delegation, and research fan-out.
 resource: src/agent/
 tags: [agent, loop, module]
-timestamp: 2026-12-29T17:49:17Z
+timestamp: 2026-12-29T18:26:00Z
 ---
 
 # Files
@@ -130,7 +130,9 @@ whose stop reason is not `end_turn` is reported as an error.
 default 4), bounded by `research.max_branches` (default 4) and
 `research.branch_timeout_secs` (default 240), and collates an excerpt
 (`branch_excerpt_chars`, default 1200) from each. A branch that fails is reported
-as a failure, never as a finding of "nothing there".
+as a failure, never as a finding of "nothing there". Branch answers that are
+identical after normalisation are folded into a pointer to the first branch, so
+two branches reaching one conclusion do not read as two findings.
 
 # context.rs
 

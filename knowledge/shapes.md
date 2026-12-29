@@ -4,7 +4,7 @@ title: Eight shapes coverage
 description: How each of Yacine Mahdid's eight agent shapes is implemented in acp-harness, and which source file carries it.
 resource: https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended
 tags: [design, shapes, reference]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T18:26:00Z
 ---
 
 # The eight shapes
@@ -51,8 +51,9 @@ The gaps that remain are listed in [state](/state.md) and
   `subagent_depth`, and there is no shared scratchpad between siblings.
 - **Agent-to-agent** delegation is off by default: `delegate.peers` is empty, so
   the `delegate` tool is not advertised until a peer is configured.
-- **Brute force research** has no deduplication or ranking across branches; it
-  concatenates excerpts.
+- **Brute force research** folds branch answers that say the same thing (case
+  and whitespace aside) and says so in the header, but it has no semantic
+  ranking; strong and weak branches still count equally.
 
 # Reading the talk's loop against the code
 
