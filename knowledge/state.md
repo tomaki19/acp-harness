@@ -3,7 +3,7 @@ type: Project State
 title: Current state
 description: Branch, commit, test status, and what remains open, as of the last knowledge-base update.
 tags: [status, handover]
-timestamp: 2026-12-29T18:26:00Z
+timestamp: 2026-12-29T19:25:00Z
 ---
 
 # Where the work stands
@@ -44,6 +44,26 @@ Three findings only showed up in environments the tests could not reach:
   for it ran on tmpfs, which does not reuse inodes.
 - **`delegate`** polled the ACP connection future by never polling it at all, so
   every delegation timed out against a healthy peer.
+
+# Local installation on this machine
+
+The harness is installed for the user and configured in two profiles:
+
+| What | Where |
+|---|---|
+| Binary | `~/.local/bin/acp-harness` (v0.1.0, on `PATH`), from the packaged tarball |
+| Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
+| Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
+
+The Mistral profile's `api_key` is a `REPLACE_WITH_YOUR_MISTRAL_API_KEY`
+placeholder; the user supplies the real key. Until then every request to
+Mistral will be refused. Use the profile with
+`acp-harness --config ~/.config/acp-harness/config-mistral.toml` or the
+`HARNESS_CONFIG` variable.
+
+Verified: `--check` passes against Lemonade (streaming and tool calling), the
+Mistral config parses with the key redacted in `--print-config`, and a full ACP
+turn against the installed binary reaches `end_turn`.
 
 # What is genuinely left
 

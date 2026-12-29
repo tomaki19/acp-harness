@@ -3,7 +3,7 @@ type: Runbook
 title: Live endpoint
 description: The local Lemonade server used for end-to-end verification, the models it serves, and how to configure the harness against it.
 tags: [runbook, endpoint, testing]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T19:25:00Z
 ---
 
 # The test endpoint
@@ -36,6 +36,13 @@ Point at another model without editing the file:
 ```sh
 HARNESS_MODEL=qwen3.5-4b-FLM ./target/debug/acp-harness --check
 ```
+
+# Installed profiles on this machine
+
+The binary is at `~/.local/bin/acp-harness` and the default configuration at
+`~/.config/acp-harness/config.toml` already targets this server, so a bare
+`acp-harness` uses it. A second profile for the Mistral cloud API lives at
+`~/.config/acp-harness/config-mistral.toml`; see [state](/state.md).
 
 # Testing a reasoning model
 

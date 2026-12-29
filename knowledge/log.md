@@ -25,4 +25,6 @@
 * **Update**: `research` now folds duplicate branch answers; noted in
   [shapes](/shapes.md) and [agent](/modules/agent.md).* **Create**: Added `scripts/package.sh` and its runbook: a release build packaged
   as a versioned, sha256-stamped .tar.gz with an install script, verified by
-  installing to a scratch prefix.
+  installing to a scratch prefix.* **Update**: Recorded the machine-local installation: `~/.local/bin/acp-harness`,
+  the Lemonade default profile, and a Mistral profile whose API key is a
+  placeholder for the user to fill.
