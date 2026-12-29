@@ -1,9 +1,9 @@
 ---
 type: Project State
 title: Current state
-description: Branch, commit, test status, and the exact remaining work, as of the last knowledge-base update.
+description: Branch, commit, test status, and what remains open, as of the last knowledge-base update.
 tags: [status, handover]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Where the work stands
@@ -11,78 +11,70 @@ timestamp: 2026-12-29T16:59:55Z
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Last commit | `f734aa2` — "Close the remaining agent shapes: persistence, delegation, parallel research" |
-| Earlier commit | `12e07e8` — "Add acp-harness: a sandboxed local agent harness speaking ACP" |
-| Uncommitted work | The whole gap-closing pass (see below) is **not committed** |
-| Tests | 95 passing, 0 failing (`cargo test`) |
-| Clippy | Clean except two pre-existing warnings in `src/agent/mod.rs:436` (complex `Pin` type) and `src/llm/client.rs:120` (field reassignment) |
-| Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 6 iterations, 4 permission prompts, file verified byte-for-byte |
-| Review | Complete — 18 findings, 1 critical, 5 high. See [review record](/operations/review-2026-12-29.md) |
+| Latest commit | `c8b9cf7` — "Fix the remaining review findings" |
+| Before that | `e8f89c9` (six blocking review findings), `5fd3958` (gap-closing pass + knowledge base), `f734aa2`, `12e07e8` |
+| Uncommitted | nothing except a pre-existing, unrelated `.ignore` from the `graft` tooling |
+| Tests | 110 passing, 0 failing |
+| Clippy | one pre-existing warning (`src/llm/client.rs:120`, field reassignment) |
+| Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back |
 
-`git status` shows modifications to `Cargo.toml`, `Cargo.lock`, `README.md`,
-`src/acp/mod.rs`, `src/agent/context.rs`, `src/agent/mod.rs`,
-`src/llm/client.rs`, `src/policy.rs`, `src/tools/browser.rs`, `src/tools/mod.rs`.
+The eight agent shapes were implemented in `f734aa2`; see
+[eight shapes coverage](/shapes.md). The gap-closing pass is `5fd3958`. The
+review findings — 18 of them — were all addressed in `e8f89c9` and `c8b9cf7`.
 
-# What the uncommitted pass does
+# What the review changed
 
-Six gaps that were listed in the README "Known limitations" were closed. Each is
-a real bug fix, not a rewrite; see [invariants](/invariants.md) for what must not
-regress.
+An independent review of the gap-closing pass found 18 findings, one critical
+and five high. All of them are fixed and pinned by tests. The full record,
+including which fixes the review judged correct, is in
+[review record, 2026-12-29](/operations/review-2026-12-29.md).
 
-1. **Compaction now accounts for the fixed prompt.** The token estimate includes
-   the system prompt and tool schemas, compaction takes a cancellation token and
-   restores drained messages if the turn is cancelled, the summariser cap went
-   from 1500 to 3000 tokens, and a provider context-overflow error triggers one
-   forced compaction and retry. See [agent module](/modules/agent.md).
-2. **Truncation keeps the tail.** `ToolOutcome::clamp` used to keep only the head
-   of oversized tool output, which cut off the error at the end of a build log.
-   It now keeps head and tail, with two-thirds of the budget going to the tail.
-3. **HTML extraction is linear.** The tag-skipping loop lowercased the whole
-   remaining document per skipped tag, which is quadratic on nested markup. It is
-   now a linear case-insensitive scan, and conversion runs in `spawn_blocking`.
-4. **IPv6 SSRF filtering is real.** The old check only rejected a few obvious
-   prefixes, so `::ffff:127.0.0.1`, NAT64, 6to4 and Teredo all reached loopback.
-   Only `2000::/3` minus special ranges is allowed, and embedded IPv4 forms are
-   unwrapped and judged as IPv4.
-5. **Approval races are narrowed.** Path resolution, the human approval wait, and
-   the write were a time-of-check/time-of-use race. The resolved file's
-   `(device, inode)` is captured before approval and re-checked immediately
-   before the mutation.
-6. **`resource_link` prompts are used, not dropped.** ACP requires every agent to
-   support resource links; they now reach the model as `[resource: name <uri>]`.
+The most consequential: **compaction never fired on a tool-heavy run.**
+`safe_split_index` walked back over every consecutive tool exchange, so a run of
+one user message plus N tool exchanges always produced a split of 0. Every long
+agent loop hit "context is full but nothing further can be compacted". It is
+now pinned by `a_tool_only_run_can_still_be_compacted`.
 
-# What is left
+Three findings only showed up in environments the tests could not reach:
 
-- **Nothing is committed.** Do not commit the pass as it stands: its review found
-  blocking bugs.
-- **The independent review is in.** It judged the six fixes: the IPv6 filter and
-  the resource-link rendering are correct; compaction, TOCTOU, clamping policy, and
-  HTML extraction are incomplete. It reported 18 findings, six of them
-  high-severity or above. The full verdict is in
-  [review record, 2026-12-29](/operations/review-2026-12-29.md).
-- **One finding was reproduced independently**: `safe_split_index` returns 0 on a
-  long tool-only run (81 messages, 40 tool exchanges), which means compaction can
-  never fire during a single-prompt agent loop. This is the most important defect
-  in the codebase right now — it defeats the compaction work that was just done.
-- **The README limitations section** was updated to match the pass, but it
-  understates what the review found. Update it again once the findings are fixed.
+- **`$HOME` mount order** made every project under the home directory read-only
+  inside the sandbox. This checkout lives under `/run/media`, so the bug was
+  invisible here; it was reproduced by replaying the mount plan in `bwrap`.
+- **ext4 inode reuse** defeated the approval-time identity check, and the test
+  for it ran on tmpfs, which does not reuse inodes.
+- **`delegate`** polled the ACP connection future by never polling it at all, so
+  every delegation timed out against a healthy peer.
 
-# Do this next, in order
+# What is genuinely left
 
-1. Fix findings 1-6 from the review record: the compaction split, the inode
-   bypass, `edit_file` overwriting a concurrent save, DNS rebinding, the `$HOME`
-   mount order that makes a workspace under home read-only, and the unpolled
-   `delegate` future.
-2. Add the three tests the reviewer noted are missing: overflow retry, cancelled
-   compaction, and an in-place edit during a pending approval.
-3. Re-run `cargo test` and `python3 scripts/acp_smoke.py`, then commit.
-4. Work through findings 7-13, then 14-18. Several need an
-   [invariant](/invariants.md) strengthened, not just a code change.
+Nothing blocking. These are the honest limits, not defects:
+
+- **Time-of-check/time-of-use is narrowed, not closed.** A race between
+  `verify_unchanged` and the syscall is still possible. Closing it needs
+  directory-handle access (`openat2` with `RESOLVE_BENEATH`, or `cap-std`).
+  See [open questions](/operations/open-questions.md).
+- **The default approval policy does not gate reads and fetches.** Deliberate,
+  and the reason the SSRF guard and workspace roots carry weight.
+- **Token estimation is character-based.** It now counts the system prompt and
+  tool schemas and no longer double-counts notes, but it is still an estimate.
+- **Integration coverage is one scenario.** A single-process ACP client covering
+  approval, cancel mid-turn, two concurrent sessions, and `session/load` replay
+  would catch the class of bug the permission deadlock belonged to. Nothing like
+  it exists yet.
+
+# Suggestions for the next pass
+
+1. **Add the missing integration tests.** This is the highest-value gap. Every
+   blocking bug found so far was a wiring bug, not an algorithm bug.
+2. **Directory-handle filesystem access**, which would let `verify_unchanged`
+   stop being a narrow race window and become a real capability.
+3. **A mock OpenAI endpoint** for the overflow and cancellation paths. The
+   retry logic is now careful, and only unit tests guard it.
 
 # If you are picking this up
 
-1. Read [invariants](/invariants.md) and [pitfalls](/pitfalls.md) first. They
-   describe bugs that were already found and fixed once.
-2. Run `cargo test` and `python3 scripts/acp_smoke.py` to confirm the baseline in
-   [build and test](/operations/build-and-test.md).
-3. Collect the outstanding review, address anything real, then commit.
+1. Read [invariants](/invariants.md) and [pitfalls](/pitfalls.md) first.
+2. Run the baseline in [build and test](/operations/build-and-test.md).
+3. Note the two traps that hid real bugs: tests run on tmpfs, and this checkout
+   is not under `$HOME`. A test can pass precisely because it avoids the
+   environment where the bug lives.

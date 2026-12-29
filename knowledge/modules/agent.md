@@ -4,7 +4,7 @@ title: agent module
 description: The turn loop — model calls, tool dispatch, context compaction, notes, subagent delegation, peer delegation, and research fan-out.
 resource: src/agent/
 tags: [agent, loop, module]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Files
@@ -46,7 +46,9 @@ Per iteration, up to `limits.max_iterations` (default 80):
 3. `llm.stream` — text and reasoning deltas go to the sink as they arrive.
    A context-overflow error is caught here and retried once (below).
 4. If the turn carries tool calls, dispatch each one and push the results as
-   `role: "tool"` messages; loop again.
+   `role: "tool"` messages; loop again. A call that never runs — because the turn
+   was cancelled mid-batch — gets a synthetic result, so the transcript stays
+   well-formed.
 5. Otherwise return with the stop reason.
 
 Finish reasons are handled before tool calls: `length` returns `MaxTokens` and
@@ -69,7 +71,10 @@ See the `context.rs` section below and
   summarisation fails, a mechanical digest is used instead, because losing the run
   is worse than a terse summary.
 - On cancellation the messages are **restored** and the function returns
-  `NotNeeded`: cancellation is a turn ending, not a summariser failure.
+  `Cancelled`: cancellation is a turn ending, not a summariser failure, and the
+  caller must not report a full context as an error.
+- If the split would leave the history opening on an assistant message, one more
+  turn is dropped, because strict chat templates require a leading user message.
 
 ## Overflow retry
 
@@ -79,9 +84,13 @@ reports a context-overflow error, the loop compacts once with
 request a single time. If nothing further can be dropped, it returns the original
 error with an explanation. It does not loop.
 
-`is_context_overflow` is deliberately broad — servers word this differently
-("context length", "maximum context", "too many tokens", "prompt is too long") —
-because the response is cheap and safe.
+Servers word this differently ("context length", "maximum context", "context
+size", "prompt is too long"), because the response is cheap and safe. It
+deliberately **excludes rate limits**: those mention tokens too, and compacting to
+fix one throws context away for nothing.
+
+The retry happens only if **nothing has been emitted**. Once a delta reached the
+client, replaying the turn would duplicate it.
 
 # Tool dispatch
 
@@ -129,7 +138,8 @@ as a failure, never as a finding of "nothing there".
 |---|---|
 | `ConversationState { messages, summary, notes, turns, .. }` | `summary` and `notes` live outside `messages` |
 | `estimated_tokens(fixed_overhead)` | character-based estimate plus the fixed overhead |
-| `maybe_compact(state, limits, llm, model, fixed_overhead, cancel)` | returns `NotNeeded` or `Compacted { dropped, summary_len }` |
+| `maybe_compact(state, limits, llm, model, fixed_overhead, summariser, cancel)` | returns `NotNeeded`, `Cancelled`, or `Compacted { dropped, summary_len }` |
+| `SummariserSettings { max_tokens_field, max_tokens, temperature }` | the endpoint's request shape, so the summariser does not hardcode `max_tokens` |
 | `is_context_overflow(&anyhow::Error) -> bool` | broad needle match on the error text |
 | `safe_split_index(messages, keep)` | never splits a tool exchange |
 

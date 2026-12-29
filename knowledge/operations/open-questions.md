@@ -3,15 +3,16 @@ type: Open Questions
 title: Open questions
 description: Unresolved decisions and weak spots that a future contributor should look at before adding features.
 tags: [open-questions, roadmap]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Security
 
 **Directory-handle filesystem access.** `verify_unchanged` narrows the
-time-of-check/time-of-use window around approval but does not close it. The real
-fix is `openat2` with `RESOLVE_BENEATH`, or `cap-std`, so a path is resolved and
-used through the same handle with no window at all. This would replace
+time-of-check/time-of-use window around approval but does not close it, and the
+final open is still a plain path open rather than `O_NOFOLLOW`. The real fix is
+`openat2` with `RESOLVE_BENEATH`, or `cap-std`, so a path is resolved and used
+through the same handle with no window at all. This would replace
 `Workspace::resolve` rather than wrap it.
 
 **The sandbox is a containment boundary, not a hard security boundary.** bubblewrap
@@ -27,8 +28,8 @@ whether fetches should be gated by default while reads stay free.
 # Context and long-horizon behaviour
 
 **Token estimation is character-based.** It now includes the system prompt and
-tool schemas, and the endpoint is treated as the authority, but a real tokeniser
-per model would be a genuine improvement.
+tool schemas, does not double-count notes or the summary, and treats the endpoint
+as the authority, but a real tokeniser per model would be a genuine improvement.
 
 **Notes are a single blob.** `update_notes` replaces the whole note. A long run
 would benefit from structured sections and retrieval-by-relevance instead of
@@ -71,6 +72,12 @@ cancellation arriving while the user is deciding — is worth a dedicated test.
 **No integration test suite.** `scripts/acp_smoke.py` is a single scenario. An
 in-process ACP client covering approval, cancel mid-turn, two concurrent sessions,
 and `session/load` replay would catch the class of bug the deadlock belonged to.
+This is the highest-value remaining gap: every blocking bug found so far was a
+wiring bug, not an algorithm bug.
+
+**No mock OpenAI endpoint.** The overflow and cancellation paths are now careful —
+one retry, none after output, cancelled compaction reported as cancelled — and only
+unit tests guard them. A small mock server would test the loop end to end.
 
 **Two clippy warnings are tolerated, not resolved:** `src/agent/mod.rs:436`
 (complex `Pin` type) and `src/llm/client.rs:120` (field reassignment). Both are

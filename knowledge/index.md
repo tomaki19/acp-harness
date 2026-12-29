@@ -1,7 +1,7 @@
 # Start here
 
 * [Project overview](/overview.md) - What acp-harness is, what it is built on, and how to run it in one page.
-* [Current state](/state.md) - Branch, commit, test status, and exactly what is left to do. Read this before touching anything.
+* [Current state](/state.md) - Branch, commit, test status, and what is genuinely left. Read this before touching anything.
 * [Architecture](/architecture.md) - How ACP, the agent loop, the LLM client, tools, and policy fit together.
 
 # The eight agent shapes
@@ -27,5 +27,5 @@
 * [Build and test](/operations/build-and-test.md) - Commands, expected output, and the one environment quirk (rustup PATH).
 * [Live endpoint](/operations/live-endpoint.md) - The local Lemonade server used for end-to-end checks, including which models work.
 * [Review process](/operations/review.md) - How to commission and collect an independent review from a Claude agent.
-* [Review record, 2026-12-29](/operations/review-2026-12-29.md) - The independent verdict on the six-fix pass: 18 findings with severities and fixes.
+* [Review record, 2026-12-29](/operations/review-2026-12-29.md) - The independent verdict on the six-fix pass: 18 findings, all since fixed. Read it when a similar bug shape appears.
 * [Open questions](/operations/open-questions.md) - Unresolved decisions and things worth investigating next.

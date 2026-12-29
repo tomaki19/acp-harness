@@ -4,7 +4,7 @@ title: llm module
 description: The OpenAI chat-completions client — SSE streaming, retries, cancellation, and the endpoint quirks each model family demands.
 resource: src/llm/
 tags: [llm, openai, module, http]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Files
@@ -46,7 +46,8 @@ into `StopReason::Cancelled`, not an error.
 # Retries
 
 Retryable means: transport failure (timeout, connect, request), HTTP 429, or 5xx —
-and only **before any output has been emitted**. Retrying after partial output
+and only **before any output has been emitted**. The agent's overflow recovery
+follows the same rule, for the same reason. Retrying after partial output
 would duplicate text on the client. Backoff is 0.5s, 1s, 2s, 4s, capped at 8s, for
 `llm.max_retries` (default 3). A `Retry-After` header is surfaced in the error
 context.

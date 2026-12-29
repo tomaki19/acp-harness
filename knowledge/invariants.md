@@ -3,7 +3,7 @@ type: Invariants
 title: Invariants
 description: Constraints that must hold. Each one exists because breaking it produced a real bug that was already fixed once.
 tags: [invariants, safety, must-read]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Why this file exists
@@ -44,10 +44,15 @@ filesystem access path that bypasses it.
   immediately before a write, edit, or delete. A file swapped for a symlink in
   that window is refused.
 - **An inode pair alone is not enough.** ext4 reuses freed inode numbers, so
-  delete-then-symlink can produce an identical `(dev, ino)`. The file *type* must
-  be part of the comparison, write and edit must refuse a symlink outright, and
-  the open must use `O_NOFOLLOW`. See
-  [review finding 2](/operations/review-2026-12-29.md#high).
+  delete-then-symlink can produce an identical `(dev, ino)`. `Identity` therefore
+  carries the entry type, size, and timestamps as well; a symlink is refused
+  outright; and the parent must canonicalise to itself. A remaining gap: the open
+  itself is not yet `O_NOFOLLOW` — see
+  [open questions](/operations/open-questions.md).
+- **An edit must re-read what it is about to overwrite.** `edit_file` reads the
+  file, waits for approval, then writes. An editor saving in place keeps the
+  inode, so identity alone would pass. The content is re-read after approval and
+  the edit is refused if it moved.
 
 # Approval
 
@@ -75,9 +80,11 @@ The mount plan is the boundary, and two details in it are load-bearing:
 
 # Tool output
 
-**Truncation keeps head and tail**, with two-thirds of the budget on the tail. A
-head-only clamp silently cuts the error out of a long build log, which turns a
-fixable failure into a mystery.
+**Truncation keeps head and tail, and which end gets the budget depends on the
+tool.** Command output is tail-heavy (two thirds), because a build failure is the
+last line and a head-only clamp turns a fixable failure into a mystery. Documents,
+file contents, and search hits are head-first, because the content is at the top
+and a footer is not worth the budget; they end with a note on how to page.
 
 # Context
 
@@ -89,9 +96,12 @@ together; separating them produces a request the API rejects.
 every consecutive tool exchange degenerates to index 0 on a tool-heavy run, and
 then compaction silently never fires. An assistant message at the split index
 already keeps its own results, because those results come *after* it — so the
-extra walk-back is both unnecessary and harmful. Verified failure:
-`safe_split_index` returned 0 on 81 messages with 40 tool exchanges
-([review finding 1](/operations/review-2026-12-29.md#critical)).
+extra walk-back is both unnecessary and harmful. Only walking back over `tool`
+messages is correct. Pinned by `a_tool_only_run_can_still_be_compacted`, which
+fails on 81 messages with 40 tool exchanges if the extra loop returns.
+
+**A split must not leave the history opening on an assistant message.** Strict
+chat templates reject that, so if the boundary is not a user turn, drop one more.
 
 Compaction must also **restore drained messages when the turn is cancelled** —
 cancellation is a turn ending, not a failure to fall back from.
@@ -102,6 +112,24 @@ The token estimate **includes the system prompt and tool schemas**, because a
 budget that ignores them is off by thousands of tokens. It is still an estimate;
 the endpoint is the authority, which is why a context-overflow error triggers one
 forced compaction and retry.
+
+Two rules keep that estimate honest:
+
+- **Notes and the summary must not be counted twice.** They are rendered into the
+  system prompt, which the caller already charges for as `fixed_overhead`.
+- **A rate limit is not an overflow.** Its wording mentions tokens too, and
+  compacting to fix one throws context away for nothing.
+
+# The transcript must stay well-formed
+
+**Every announced tool call gets exactly one result.** Returning from the middle of
+a batch — on cancellation, for instance — must synthesise results for the calls
+that never ran. A strict endpoint rejects every later request in the session
+otherwise, and the failure appears long after its cause.
+
+**A retry must never replay emitted output.** Once any delta reached the client,
+the turn cannot be restarted without duplicating it, so overflow recovery only
+applies before the first token.
 
 # Testing
 

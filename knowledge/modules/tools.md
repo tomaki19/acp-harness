@@ -4,7 +4,7 @@ title: tools module
 description: The tool registry and every tool's contract — filesystem, console, browser — plus the approval gate and output clamping.
 resource: src/tools/
 tags: [tools, module, safety]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Files
@@ -51,10 +51,15 @@ path is what gets checked, and why `verify_unchanged` runs after the wait.
 
 Every result is clamped to `limits.max_tool_output_bytes` (32 KiB default).
 
-**It keeps head and tail, and the tail gets two-thirds of the budget.** Failures
-are usually at the end of the output: a build log whose last line is the error.
-Head-only truncation turns a fixable failure into a mystery. Boundaries are
-adjusted to UTF-8 character boundaries, and the gap is marked with
+**It keeps head and tail, and the share depends on the tool** (`Tail::Heavy` or
+`Tail::Light`):
+
+| Tool | Strategy | Why |
+|---|---|---|
+| `run_command` | tail-heavy, two thirds | A build failure is the last line; head-only truncation turns a fixable failure into a mystery |
+| everything else | head-first, a quarter tail | A page or file's content is at the top; a footer is not worth the budget. These end with a note on how to page |
+
+Boundaries are adjusted to UTF-8 character boundaries, and the gap is marked with
 `… [N bytes omitted] …`.
 
 # Filesystem tools
@@ -100,6 +105,7 @@ no unsandboxed fallback.
 | Scheme | `http`/`https` only |
 | Allowlist | `browser.allowed_domains`, matched on label boundaries |
 | Addresses | every resolved address must be public unless `allow_private_networks` |
+| Connect-time | the client's own `dns_resolver` applies the same rule, so a rebinding answer is refused; proxy discovery is off |
 | IPv6 | only `2000::/3` minus special ranges; NAT64, 6to4, Teredo and IPv4-mapped unwrapped |
 | Redirects | followed manually so every hop is re-checked, capped by `max_redirects` |
 | Size and time | `max_bytes` (2 MiB) and `timeout_secs` (30) |

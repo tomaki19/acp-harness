@@ -3,7 +3,7 @@ type: Runbook
 title: Build and test
 description: The commands that build, test, and exercise the harness end to end, including the environment quirk that breaks every build without it.
 tags: [runbook, build, test]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # The one environment quirk
@@ -36,7 +36,7 @@ Expected: `Finished dev profile`. The binary is `target/debug/acp-harness`.
 cargo test
 ```
 
-Expected: **95 passed, 0 failed** (as of the last update; see
+Expected: **110 passed, 0 failed** (as of the last update; see
 [state](/state.md)). Includes sandbox containment, path containment, clamping,
 IPv6 filtering, closing-tag matching, compaction boundaries, and SSE frame
 parsing.
@@ -70,9 +70,8 @@ proving nothing — this is exactly how the inode-reuse bypass survived its own 
 cargo clippy --all-targets
 ```
 
-Expected: two pre-existing warnings only — `src/agent/mod.rs:436` (complex `Pin`
-type, deliberately boxed for the `Send` cycle) and `src/llm/client.rs:120` (field
-reassignment). Anything else is new.
+Expected: one pre-existing warning, `src/llm/client.rs:120` (field reassignment).
+Anything else is new.
 
 # End-to-end over ACP
 

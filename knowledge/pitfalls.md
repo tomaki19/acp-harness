@@ -3,7 +3,7 @@ type: Pitfalls
 title: Known pitfalls
 description: Concrete traps that cost real debugging time, with the symptom and the fix for each.
 tags: [pitfalls, debugging, must-read]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # The ACP permission deadlock
@@ -63,6 +63,19 @@ See [the ACP permission deadlock](/invariants.md#the-acp-permission-deadlock).
 |---|---|
 | `scripts/acp_smoke.py` makes its own workspace | A `cd` before it is useless; the prompt itself must create the fixtures |
 | Text-only prompts hide the deadlock | A smoke test that never triggers a tool call proves nothing about approval routing |
+
+# Environment traps that hide bugs
+
+These are the reason a bug can survive a passing test suite.
+
+| Trap | Detail |
+|---|---|
+| Tests run on tmpfs | `cargo test` uses `TMPDIR` for scratch workspaces, which is tmpfs here. tmpfs does not reuse inode numbers, so an ext4 delete-then-symlink race cannot reproduce — and the test "proving" it was closed proved nothing |
+| This checkout is not under `$HOME` | The workspace lives under `/run/media`, so a mount-plan bug that makes every home-directory project read-only is invisible. Reproduce mount ordering by replaying the plan in `bwrap` against a directory under `/home` |
+| Flag inspection is not behaviour | A mount plan can look correct and behave wrongly: the last bind over a path wins, so ordering matters and comparing argument lists cannot see it. Assert the outcome (a write succeeds), not the arguments |
+
+A useful check before trusting a green suite: does the test run in the same
+environment as the bug? If not, the test is a hypothesis, not a proof.
 
 # Configuration traps
 

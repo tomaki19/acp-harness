@@ -4,7 +4,7 @@ title: acp module
 description: The ACP server adapter — sessions, prompt handling, permission requests, streaming updates, and session load.
 resource: src/acp/mod.rs
 tags: [acp, protocol, module]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Purpose
@@ -74,8 +74,10 @@ Stop reason mapping:
 # Content blocks
 
 `extract_text` accepts text, and renders `resource_link` blocks as
-`[resource: name <uri> (mime) — description]` so the model can read or fetch them
-itself. Images and audio cannot be represented in a text prompt, so they are
+`[resource: name <uri> at path /abs/path (mime) — description]` so the model can
+read or fetch them itself. The `at path` part appears only for `file://` URIs,
+with `localhost` authority and percent-encoding resolved, because the file tools
+take paths rather than URLs. Images and audio cannot be represented in a text prompt, so they are
 counted and reported in a trailing note rather than silently dropped. A prompt
 made only of unsupported blocks is an error, not an empty turn.
 

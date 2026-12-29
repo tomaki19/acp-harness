@@ -2,14 +2,21 @@
 
 ## 2026-12-29
 
-* **Create**: Established the knowledge bundle for `acp-harness`, covering the
-  project overview, architecture, the eight agent shapes, invariants, pitfalls,
-  the six module references, and four operational runbooks.
-* **Update**: Recorded that the gap-closing pass is uncommitted on `main`.
-* **Create**: Added the [review record](/operations/review-2026-12-29.md) for the
-  completed independent review — 18 findings, six of them high-severity or above.
+* **Create**: Established the knowledge bundle for `acp-harness`: the project
+  overview, architecture, the eight agent shapes, invariants, pitfalls, the six
+  module references, and four operational runbooks.
+* **Create**: Added the [review record](/operations/review-2026-12-29.md) for an
+  independent review of the gap-closing pass — 18 findings, six high-severity or
+  above, one critical.
+* **Update**: Recorded that the gap-closing pass was uncommitted on `main`.
 * **Update**: Strengthened the path-containment and compaction rules in
-  [invariants](/invariants.md) after the review showed the original wording allowed
-  the failures it was meant to prevent.
-* **Update**: Noted in [build and test](/operations/build-and-test.md) that tests
-  run on tmpfs and cannot reproduce ext4 inode-reuse races.
+  [invariants](/invariants.md) after the review showed the original wording
+  allowed the failures it was meant to prevent.
+* **Update**: Fixed all 18 findings in `e8f89c9` and `c8b9cf7`, each with a test
+  that fails without the fix, and marked the record resolved.
+* **Update**: Recorded the two environment traps that let real bugs survive a
+  green suite — tests run on tmpfs, and this checkout is not under `$HOME` — in
+  [pitfalls](/pitfalls.md) and [build and test](/operations/build-and-test.md).
+* **Update**: Refreshed [state](/state.md), the module references, and
+  [open questions](/operations/open-questions.md) to match the fixed code:
+  110 tests passing, one pre-existing clippy warning, live ACP turn verified.

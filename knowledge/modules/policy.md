@@ -4,7 +4,7 @@ title: policy module
 description: Workspace containment, path resolution, the approval policy, and the command allowlist — the single choke point for filesystem and execution safety.
 resource: src/policy.rs
 tags: [policy, safety, module]
-timestamp: 2026-12-29T16:59:55Z
+timestamp: 2026-12-29T17:49:17Z
 ---
 
 # Purpose
@@ -24,8 +24,14 @@ Every filesystem tool routes through here. There is no second way in.
 | `primary()` | The root used for relative paths and for display |
 | `resolve(requested)` | Canonical path inside a root, or an error |
 | `resolve_for_unlink(requested)` | The *name* to unlink, with the parent validated |
-| `snapshot(path)` | `(device, inode)` via `symlink_metadata`, or `None` if absent |
+| `snapshot(path)` | An `Identity` via `symlink_metadata`, or `None` if absent |
 | `verify_unchanged(path, expected)` | Re-checks the snapshot after the approval wait |
+
+`Identity` is deliberately more than `(device, inode)`: it carries the entry type,
+size, and timestamps. ext4 hands a freed inode number to the next file created in
+that directory, so a deleted file replaced by a symlink can reproduce the inode
+pair exactly. The type is what catches that substitution; the timestamps and size
+catch an in-place rewrite.
 
 ## `resolve` in order
 
@@ -62,9 +68,10 @@ It re-reads `(dev, ino)` and fails if the entry was replaced or disappeared, the
 canonicalises the parent and confirms the whole path is still inside a root.
 
 **This narrows the time-of-check/time-of-use window; it does not close it.** A
-race between this check and the syscall is still possible. Closing it needs
-directory-handle access — `openat2` with `RESOLVE_BENEATH` or `cap-std` — which is
-not used yet. See [open questions](/operations/open-questions.md).
+race between this check and the syscall is still possible, and the final open is
+not yet `O_NOFOLLOW`. Closing it needs directory-handle access — `openat2` with
+`RESOLVE_BENEATH` or `cap-std` — which is not used yet. See
+[open questions](/operations/open-questions.md).
 
 # Approval policy
 
