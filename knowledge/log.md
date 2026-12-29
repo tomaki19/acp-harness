@@ -23,4 +23,6 @@
   that drives the real binary over ACP stdio against a scripted endpoint,
   covering approval, cancel, replay, and overflow recovery.
 * **Update**: `research` now folds duplicate branch answers; noted in
-  [shapes](/shapes.md) and [agent](/modules/agent.md).
+  [shapes](/shapes.md) and [agent](/modules/agent.md).* **Create**: Added `scripts/package.sh` and its runbook: a release build packaged
+  as a versioned, sha256-stamped .tar.gz with an install script, verified by
+  installing to a scratch prefix.

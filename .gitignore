@@ -1,5 +1,7 @@
 # Build artifacts
 /target/
+/dist/
+
 
 # Local tool caches and session state (e.g. an agent's own cache directory).
 /graft/

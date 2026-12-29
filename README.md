@@ -271,6 +271,7 @@ cargo test                 # unit tests, including sandbox containment
 cargo clippy --all-targets
 python3 scripts/acp_smoke.py   # full ACP round trip against a live endpoint
 ./target/debug/acp-harness --check
+scripts/package.sh             # release build + installable .tar.gz in dist/
 ```
 
 [acp]: https://agentclientprotocol.com

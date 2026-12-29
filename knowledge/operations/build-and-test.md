@@ -144,5 +144,6 @@ command step. That is the intended behaviour, not a bug.
 
 # Related
 
+- [Packaging and installation](/operations/packaging.md) — building the distributable tarball.
 - [Live endpoint](/operations/live-endpoint.md) — which model to test against.
 - [Pitfalls](/pitfalls.md) — why some of these commands look unusual.

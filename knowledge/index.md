@@ -26,6 +26,7 @@
 
 * [Build and test](/operations/build-and-test.md) - Commands, expected output, and the one environment quirk (rustup PATH).
 * [Live endpoint](/operations/live-endpoint.md) - The local Lemonade server used for end-to-end checks, including which models work.
+* [Packaging and installation](/operations/packaging.md) - Building the distributable .tar.gz, what it contains, and how to install it.
 * [Review process](/operations/review.md) - How to commission and collect an independent review from a Claude agent.
 * [Review record, 2026-12-29](/operations/review-2026-12-29.md) - The independent verdict on the six-fix pass: 18 findings, all since fixed. Read it when a similar bug shape appears.
 * [Open questions](/operations/open-questions.md) - Unresolved decisions and things worth investigating next.
