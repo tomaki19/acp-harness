@@ -1,0 +1,116 @@
+---
+type: Module Reference
+title: config module
+description: Every configuration knob, its default, and why the default is what it is.
+resource: src/config.rs
+tags: [config, module, defaults]
+timestamp: 2026-12-29T16:59:55Z
+---
+
+# Loading
+
+```rust
+Config::load(explicit: Option<&Path>) -> Result<Config>
+```
+
+Precedence: `--config` / `HARNESS_CONFIG`, then
+`$XDG_CONFIG_HOME/acp-harness/config.toml`, else built-in defaults. CLI flags
+`--base-url` / `--model` override the file. Every struct uses
+`#[serde(default, deny_unknown_fields)]`, so a typo is a startup error rather than
+a silently ignored line — keep it that way.
+
+**TOML has no `null`**, so an option that can be *unset* must default to the unset
+value. `temperature` is `None` by default for exactly this reason.
+
+# `llm`
+
+| Key | Default | Why |
+|---|---|---|
+| `base_url` | `http://127.0.0.1:13305/v1` | A stock local Lemonade server; includes the `/v1` prefix |
+| `model` | `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL` | The model installed on the test box |
+| `api_key` | unset | Optional; sent as a bearer token when present |
+| `temperature` | unset (omitted) | Reasoning models reject any value but their own default |
+| `max_tokens` | unset | Server default |
+| `max_tokens_field` | `max_tokens` | `max_completion_tokens` for OpenAI reasoning models |
+| `echo_reasoning` | `true` | Some endpoints reject `reasoning_content` in history |
+| `request_timeout_secs` | 3600 | A long local generation can exceed any sane request timeout |
+| `read_timeout_secs` | 120 | The useful knob for slow models: gap between chunks |
+| `max_retries` | 3 | Retries only before any output was emitted |
+| `extra_headers` | empty | Gateways that need routing hints |
+
+# `limits`
+
+| Key | Default | Why |
+|---|---|---|
+| `max_iterations` | 80 | Tool-calling iterations in one prompt turn |
+| `context_budget` | 131072 | Total window, in tokens |
+| `compact_threshold` | 0.65 | Compact at 65% — headroom before the endpoint refuses |
+| `keep_recent_messages` | 10 | Verbatim tail preserved by compaction |
+| `max_tool_output_bytes` | 32768 | Per-result clamp; tail gets two-thirds |
+| `command_timeout_secs` | 120 | Wall-clock cap for one command |
+| `subagent_depth` | 2 | `task` nesting; 0 disables delegation |
+
+# `console`
+
+| Key | Default | Why |
+|---|---|---|
+| `approval` | `on_write_or_execute` | Ask before anything that mutates or executes |
+| `allowlist` | **empty** | A command line goes to `sh`; prefix matching is not safety |
+| `allow_network` | `false` | The sandbox unshares every namespace, including net |
+| `timeout_secs` | unset | Falls back to `limits.command_timeout_secs` |
+| `approval_timeout_secs` | 600 | A client that never answers refuses rather than hangs |
+
+# `browser`
+
+| Key | Default |
+|---|---|
+| `enabled` | `true` |
+| `allowed_domains` | empty = any public host |
+| `max_bytes` | 2 MiB |
+| `timeout_secs` | 30 |
+| `allow_private_networks` | `false` — this is the SSRF guard |
+| `user_agent` | `acp-harness/<version>` |
+| `max_redirects` | 5 |
+
+# `session`
+
+| Key | Default | Why |
+|---|---|---|
+| `persist` | `true` | The continual-harness shape; also gates the `load_session` capability |
+| `store_dir` | `$XDG_STATE_HOME/acp-harness/sessions` | Transcripts survive process exit |
+
+# `delegate`
+
+| Key | Default | Why |
+|---|---|---|
+| `peers` | **empty** | Enabling lets the model spend money elsewhere; must be explicit |
+| `timeout_secs` | 600 | A peer's process is killed after this |
+
+A peer is `{ name, description, command, args }`; `command` + `args` must speak
+ACP on stdin/stdout.
+
+# `research`
+
+| Key | Default |
+|---|---|
+| `enabled` | `true` |
+| `max_branches` | 4 |
+| `concurrency` | 4 |
+| `branch_timeout_secs` | 240 |
+| `branch_excerpt_chars` | 1200 |
+
+# `workspace`
+
+| Key | Default | Why |
+|---|---|---|
+| `extra_roots` | empty | Additional writable roots beyond the session `cwd` |
+
+# Tests
+
+Configuration tests cover defaults, unknown-key rejection, TOML round-trip, the
+key redaction in `main`, and URL assembly.
+
+# Related
+
+- [Overview](/overview.md#running-it) — how to generate an example config.
+- [LLM module](/modules/llm.md#endpoint-quirks) — what the `llm` quirks are for.

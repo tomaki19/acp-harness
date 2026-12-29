@@ -10,7 +10,8 @@
 //! * redirects are followed manually so each hop is re-checked;
 //! * response size and time are bounded.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use std::time::Duration;
 
 use serde_json::Value;
@@ -97,7 +98,11 @@ pub async fn fetch_url(
         };
 
         let text = if content_type.contains("html") {
-            html_to_text(&body)
+            // Parsing is pure CPU work; keep it off the async workers.
+            match tokio::task::spawn_blocking(move || html_to_text(&body)).await {
+                Ok(text) => text,
+                Err(e) => return ToolOutcome::err(format!("extracting html text: {e}")),
+            }
         } else if content_type.starts_with("text/") || content_type.contains("json")
             || content_type.contains("xml") || content_type.is_empty()
         {
@@ -126,11 +131,18 @@ async fn check_target(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), 
     if scheme != "http" && scheme != "https" {
         return Err(format!("scheme {scheme:?} is not allowed; use http or https"));
     }
-    let host = url.host_str().ok_or_else(|| "URL has no host".to_string())?;
+    // `host()` is the parsed host, so an IPv6 literal arrives as an address
+    // rather than a bracketed string that would not parse.
+    let host = url.host().ok_or_else(|| "URL has no host".to_string())?;
+    let host_display = match &host {
+        url::Host::Domain(name) => (*name).to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    };
 
-    if !config.allowed_domains.is_empty() && !domain_allowed(host, &config.allowed_domains) {
+    if !config.allowed_domains.is_empty() && !domain_allowed(&host_display, &config.allowed_domains) {
         return Err(format!(
-            "host {host:?} is not in browser.allowed_domains ({})",
+            "host {host_display:?} is not in browser.allowed_domains ({})",
             config.allowed_domains.join(", ")
         ));
     }
@@ -140,28 +152,37 @@ async fn check_target(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), 
     }
 
     let port = url.port_or_known_default().unwrap_or(80);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public(ip) {
-            return Err(format!("address {ip} is private or loopback; refusing to fetch"));
+    match host {
+        url::Host::Ipv4(ip) => {
+            if !is_public(IpAddr::V4(ip)) {
+                return Err(format!("address {ip} is private or loopback; refusing to fetch"));
+            }
+            return Ok(());
         }
-        return Ok(());
+        url::Host::Ipv6(ip) => {
+            if !is_public(IpAddr::V6(ip)) {
+                return Err(format!("address {ip} is private or loopback; refusing to fetch"));
+            }
+            return Ok(());
+        }
+        url::Host::Domain(_) => {}
     }
 
-    let resolved = tokio::net::lookup_host((host, port))
+    let resolved = tokio::net::lookup_host((host_display.as_str(), port))
         .await
-        .map_err(|e| format!("resolving {host}: {e}"))?;
+        .map_err(|e| format!("resolving {host_display}: {e}"))?;
     let mut any = false;
     for addr in resolved {
         any = true;
         if !is_public(addr.ip()) {
             return Err(format!(
-                "{host} resolves to {} — private or loopback address refused",
+                "{host_display} resolves to {} — private or loopback address refused",
                 addr.ip()
             ));
         }
     }
     if !any {
-        return Err(format!("{host} did not resolve to any address"));
+        return Err(format!("{host_display} did not resolve to any address"));
     }
     Ok(())
 }
@@ -180,23 +201,75 @@ fn domain_allowed(host: &str, allowed: &[String]) -> bool {
     })
 }
 
-/// Public, routable addresses only.
+/// Public, routable addresses only. IPv6 is allowed through `2000::/3` minus
+/// the special ranges inside it, and every form that embeds an IPv4 address is
+/// unwrapped and judged as IPv4.
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_v4(v4);
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // unique local fc00::/7
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // link local fe80::/10
-                || (v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
+        IpAddr::V6(v6) => is_public_v6(v6),
     }
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible, deprecated (::/96).
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+    if segments[0] == 0x64 && segments[1] == 0xff9b {
+        if segments[2..6].iter().all(|s| *s == 0) {
+            return is_public_v4(Ipv4Addr::new(
+                (segments[6] >> 8) as u8,
+                segments[6] as u8,
+                (segments[7] >> 8) as u8,
+                segments[7] as u8,
+            ));
+        }
+        return false;
+    }
+    // 6to4 2002::/16 carries the IPv4 address in the next 32 bits.
+    if segments[0] == 0x2002 {
+        return is_public_v4(Ipv4Addr::new(
+            (segments[1] >> 8) as u8,
+            segments[1] as u8,
+            (segments[2] >> 8) as u8,
+            segments[2] as u8,
+        ));
+    }
+    // Teredo 2001::/32 tunnels over IPv4 to the client address in the last 32
+    // bits, bit-inverted.
+    if segments[0] == 0x2001 && segments[1] == 0 {
+        return is_public_v4(Ipv4Addr::new(
+            !(segments[6] >> 8) as u8,
+            !segments[6] as u8,
+            !(segments[7] >> 8) as u8,
+            !segments[7] as u8,
+        ));
+    }
+
+    // Global unicast is 2000::/3; everything else is loopback, unique local,
+    // link local, multicast, unspecified, or reserved, so refuse it outright
+    // rather than enumerate.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // 2001:db8::/32 documentation
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // 2001:2::/48 benchmarking
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+        // 2001:10::/28 ORCHID, 2001:20::/28 ORCHIDv2
+        || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
+        // 2001:0000::/23 IETF protocol assignments
+        || (segments[0] == 0x2001 && segments[1] < 0x0200)
+        // 3fff::/20 documentation added in RFC 9637
+        || (segments[0] & 0xfff0) == 0x3ff0)
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -291,13 +364,8 @@ fn html_to_text(html: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect();
         if !tag_lower.starts_with('/') && SKIP.contains(&name.as_str()) {
-            let closing = format!("</{name}");
-            match rest[open..].to_ascii_lowercase().find(&closing) {
-                Some(end) => {
-                    let tail = &rest[open + end..];
-                    let skip_to = tail.find('>').map_or(rest.len() - open, |i| end + i + 1);
-                    rest = &rest[open + skip_to..];
-                }
+            match find_closing_tag(&rest[open..], &name) {
+                Some(end) => rest = &rest[open + end..],
                 None => break,
             }
             continue;
@@ -318,6 +386,31 @@ fn html_to_text(html: &str) -> String {
         rest = &after[close + 1..];
     }
     collapse_blank_lines(&out)
+}
+
+/// Finds `</name` case-insensitively without copying the haystack, and returns
+/// the offset just past the following `>`. Scanning is linear in the length of
+/// `haystack`; lowercasing it per candidate tag made deeply nested pages
+/// quadratic.
+fn find_closing_tag(haystack: &str, name: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let pattern = name.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = haystack[offset..].find("</") {
+        let start = offset + found;
+        let after = start + 2;
+        let end = after + pattern.len();
+        // The name must end on a tag boundary, or `</scripted>` would match
+        // `script` and jump past the wrong `>`.
+        let boundary = bytes
+            .get(end)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if end <= bytes.len() && boundary && bytes[after..end].eq_ignore_ascii_case(pattern) {
+            return haystack[start..].find('>').map(|i| start + i + 1);
+        }
+        offset = after;
+    }
+    None
 }
 
 /// Appends `ch` unless the buffer already ends in equivalent whitespace.
@@ -494,5 +587,80 @@ mod tests {
         let url = reqwest::Url::parse("http://localhost:8080/").unwrap();
         let error = check_target(&url, &config).await.unwrap_err();
         assert!(error.contains("private or loopback"), "{error}");
+    }
+
+    #[test]
+    fn ipv6_special_and_embedded_ranges_are_not_public() {
+        for ip in [
+            // Outside 2000::/3 entirely.
+            "::1",
+            "::",
+            "fc00::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "ff02::1",
+            // Inside 2000::/3 but reserved or documentation.
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
+            "3fff::1",
+            // Embedded IPv4 is judged as IPv4.
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.1.2.3",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2002:0a00:1::1",
+            "2001::ffff:0100:0000",
+        ] {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(!is_public(parsed), "{ip} should not be public");
+        }
+        for ip in [
+            "2606:4700:4700::1111",
+            "2a00:1450:4001:81b::200e",
+            "64:ff9b::8.8.8.8",
+            "2002:0808:0808::1",
+        ] {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(is_public(parsed), "{ip} should be public");
+        }
+    }
+
+    #[tokio::test]
+    async fn bracketed_ipv6_literals_are_inspected() {
+        let config = BrowserConfig::default();
+        let url = reqwest::Url::parse("http://[::1]:8080/").unwrap();
+        let error = check_target(&url, &config).await.unwrap_err();
+        assert!(error.contains("private or loopback"), "{error}");
+
+        let url = reqwest::Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
+        assert!(check_target(&url, &config).await.is_err());
+    }
+
+    #[test]
+    fn finds_closing_tag_case_insensitively() {
+        assert_eq!(find_closing_tag("<script>x</SCRIPT>rest", "script"), Some(18));
+        assert_eq!(find_closing_tag("</script>rest", "script"), Some(9));
+        assert_eq!(find_closing_tag("nothing here", "script"), None);
+        // A tag name that merely starts with the skipped name is not the closing tag.
+        assert_eq!(find_closing_tag("</scripts>x</script>", "script"), Some(20));
+        assert_eq!(find_closing_tag("</SCRIPT >x", "script"), Some(10));
+    }
+
+    #[test]
+    fn deeply_nested_markup_stays_linear() {
+        // Each skipped element used to lowercase the whole remaining document,
+        // so this took quadratic time. It must now finish quickly.
+        let mut html = String::new();
+        for _ in 0..20_000 {
+            html.push_str("<script>noise</script><p>text</p>");
+        }
+        let started = std::time::Instant::now();
+        let text = html_to_text(&html);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "too slow");
+        assert_eq!(text.matches("text").count(), 20_000);
+        assert!(!text.contains("noise"), "{}", &text[..200.min(text.len())]);
     }
 }

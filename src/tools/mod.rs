@@ -36,18 +36,29 @@ impl ToolOutcome {
     }
 
     /// Clamps output so one chatty command cannot blow the context window.
-    pub fn clamp(mut self, max_bytes: usize) -> Self {
-        if self.output.len() > max_bytes {
-            let mut end = max_bytes;
-            while end > 0 && !self.output.is_char_boundary(end) {
-                end -= 1;
-            }
-            let omitted = self.output.len() - end;
-            self.output.truncate(end);
-            self.output
-                .push_str(&format!("\n… [truncated {omitted} bytes of tool output]"));
+    ///
+    /// Keeps the head *and* the tail. A build failure puts its errors at the
+    /// end, so head-only truncation hands the model the boilerplate and hides
+    /// the reason it failed.
+    pub fn clamp(self, max_bytes: usize) -> Self {
+        if self.output.len() <= max_bytes {
+            return self;
         }
-        self
+        // Failures are usually at the end, so the tail gets the larger share.
+        let tail_budget = max_bytes * 2 / 3;
+        let head_budget = max_bytes - tail_budget;
+
+        let head_end = floor_boundary(&self.output, head_budget);
+        let tail_start = ceil_boundary(&self.output, self.output.len() - tail_budget);
+        let omitted = tail_start.saturating_sub(head_end);
+
+        let mut output = String::with_capacity(max_bytes + 64);
+        output.push_str(&self.output[..head_end]);
+        output.push_str(&format!(
+            "\n… [{omitted} bytes omitted] …\n"
+        ));
+        output.push_str(&self.output[tail_start..]);
+        Self { output, ..self }
     }
 }
 
@@ -411,6 +422,10 @@ impl ToolRegistry {
             Ok(p) => p,
             Err(e) => return ToolOutcome::err(e.to_string()),
         };
+        let before = match self.workspace.snapshot(&resolved) {
+            Ok(identity) => identity,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
         let bytes = content.len();
         if let Some(reason) = self
             .gate(
@@ -423,6 +438,9 @@ impl ToolRegistry {
             .await
         {
             return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+        if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
+            return ToolOutcome::err(e.to_string());
         }
         if let Some(parent) = resolved.parent()
             && let Err(e) = tokio::fs::create_dir_all(parent).await
@@ -468,6 +486,10 @@ impl ToolRegistry {
                 ));
             }
         }
+        let before = match self.workspace.snapshot(&resolved) {
+            Ok(identity) => identity,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
         if let Some(reason) = self
             .gate(
                 Action::Write,
@@ -479,6 +501,9 @@ impl ToolRegistry {
             .await
         {
             return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+        if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
+            return ToolOutcome::err(e.to_string());
         }
         let updated = if replace_all {
             original.replace(old, new)
@@ -513,6 +538,10 @@ impl ToolRegistry {
             ));
         }
 
+        let before = match self.workspace.snapshot(&resolved) {
+            Ok(identity) => identity,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+        };
         if let Some(reason) = self
             .gate(
                 Action::Delete,
@@ -524,6 +553,9 @@ impl ToolRegistry {
             .await
         {
             return ToolOutcome::err(format!("rejected by user: {reason}"));
+        }
+        if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
+            return ToolOutcome::err(e.to_string());
         }
 
         // lstat, so a symlink is unlinked rather than followed.
@@ -594,6 +626,24 @@ impl ToolRegistry {
     }
 }
 
+/// Largest index <= `limit` on a char boundary.
+fn floor_boundary(text: &str, limit: usize) -> usize {
+    let mut index = limit.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Smallest index >= `start` on a char boundary.
+fn ceil_boundary(text: &str, start: usize) -> usize {
+    let mut index = start.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 /// Which read-only tools need a gate entry, and how to describe them.
 ///
 /// These never require approval under `OnWriteOrExecute`; they are listed so
@@ -627,10 +677,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clamp_keeps_head_and_tail() {
+        let body = format!("HEAD{}TAIL", "x".repeat(4000));
+        let out = ToolOutcome::ok(body).clamp(200);
+        assert!(out.output.starts_with("HEAD"), "{}", &out.output[..40]);
+        assert!(out.output.ends_with("TAIL"), "{}", &out.output[out.output.len() - 40..]);
+        assert!(out.output.contains("bytes omitted"));
+        assert!(out.output.len() <= 200 + 64, "{}", out.output.len());
+    }
+
+    #[test]
+    fn clamp_preserves_the_error_at_the_end_of_a_build_log() {
+        // The failure is the last line, which head-only truncation would drop.
+        let body = format!("{}error: cannot find crate `foo`", "compiling…\n".repeat(2000));
+        let out = ToolOutcome::ok(body).clamp(500);
+        assert!(out.output.contains("cannot find crate `foo`"), "{}", out.output);
+    }
+
+    #[test]
     fn clamp_respects_utf8_boundaries() {
-        let out = ToolOutcome::ok("äöü".repeat(100)).clamp(10);
-        assert!(out.output.is_char_boundary(out.output.find('\n').unwrap()));
-        assert!(out.output.contains("truncated"));
+        let out = ToolOutcome::ok("äöü".repeat(200)).clamp(10);
+        assert!(out.output.contains("bytes omitted"));
+        // Slicing at a non-boundary would have panicked already; assert validity.
+        assert!(std::str::from_utf8(out.output.as_bytes()).is_ok());
     }
 
     #[test]

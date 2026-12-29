@@ -1,0 +1,118 @@
+---
+type: Module Reference
+title: policy module
+description: Workspace containment, path resolution, the approval policy, and the command allowlist — the single choke point for filesystem and execution safety.
+resource: src/policy.rs
+tags: [policy, safety, module]
+timestamp: 2026-12-29T16:59:55Z
+---
+
+# Purpose
+
+`src/policy.rs` answers two questions and nothing else:
+
+1. **May this path be touched?** — `Workspace`.
+2. **Must the user be asked?** — `needs_approval` and `command_allowlisted`.
+
+Every filesystem tool routes through here. There is no second way in.
+
+# `Workspace`
+
+| Method | Contract |
+|---|---|
+| `new(cwd, extra_roots)` | Canonicalises every root; a missing or non-directory root is a startup error |
+| `primary()` | The root used for relative paths and for display |
+| `resolve(requested)` | Canonical path inside a root, or an error |
+| `resolve_for_unlink(requested)` | The *name* to unlink, with the parent validated |
+| `snapshot(path)` | `(device, inode)` via `symlink_metadata`, or `None` if absent |
+| `verify_unchanged(path, expected)` | Re-checks the snapshot after the approval wait |
+
+## `resolve` in order
+
+1. Reject a NUL byte.
+2. Join to the primary root if relative, then `normalise` (collapse `.` and `..`)
+   **lexically**, without touching the filesystem.
+3. If the result canonicalises, it must start with a root — done.
+4. Otherwise walk the unresolved tail from the root down, component by
+   component, with `symlink_metadata`:
+   - a symlink is followed once, canonicalised, and must land inside a root;
+     a **dangling** link is rejected outright;
+   - more than 16 symlinks is an error;
+   - the first missing component means the rest is creation, which is fine as
+     long as it stays lexically inside (`..` is already gone).
+
+Step 4 is why `Path::exists()` is not used: `exists()` follows symlinks and calls
+a dangling link *absent*, which would let a cloned repository ship a link whose
+name looks harmless and whose target is outside the workspace.
+
+## `resolve_for_unlink`
+
+Resolves the **parent** with the full checks and keeps the last component as a
+name. Deleting `link` unlinks `link`, not the tree it points at. The name may not
+be `.` or `..`, and the entry must exist.
+
+## `verify_unchanged`
+
+```rust
+pub fn verify_unchanged(&self, path: &Path, expected: Option<(u64, u64)>) -> Result<()>
+```
+
+Called after the approval wait and immediately before a write, edit, or delete.
+It re-reads `(dev, ino)` and fails if the entry was replaced or disappeared, then
+canonicalises the parent and confirms the whole path is still inside a root.
+
+**This narrows the time-of-check/time-of-use window; it does not close it.** A
+race between this check and the syscall is still possible. Closing it needs
+directory-handle access — `openat2` with `RESOLVE_BENEATH` or `cap-std` — which is
+not used yet. See [open questions](/operations/open-questions.md).
+
+# Approval policy
+
+```rust
+pub fn needs_approval(policy: ApprovalPolicy, action: Action, allowlisted: bool) -> bool
+```
+
+| `console.approval` | Asks for |
+|---|---|
+| `never` | nothing — tests only |
+| `on_write_or_execute` (default) | `Write`, `Delete`, `Execute`; `Execute` is skipped when allowlisted |
+| `always` | everything, including `Read`, `Search`, `Fetch` |
+
+`Action` is `Read | Write | Delete | Execute | Search | Fetch`;
+`is_mutating()` is `Write | Delete | Execute`.
+
+Note the default does **not** gate reads and fetches. That is a deliberate
+usability choice, and the reason the browser's SSRF guard and the workspace roots
+matter: an injected instruction can read within the workspace and fetch outward
+without a prompt unless the policy is `always`.
+
+# Command allowlist
+
+```rust
+pub fn command_allowlisted(allowlist: &[String], command: &str) -> bool
+```
+
+The list is **empty by default**. The check is exact command equality, or an
+allowlisted command followed by plain arguments. A command line is disqualified
+entirely if it contains:
+
+- any shell metacharacter: `; & | $ ` > < ( ) { } * ? [ ] ~ !`
+- a newline or carriage return
+- a double quote, single quote, or backslash
+
+Quoting is rejected rather than parsed, so there is no quoting variant to get
+wrong. This is not decoration: the string is handed to `sh -c`, so a prefix match
+alone would let `ls; rm -rf ~` and `ls $(cmd)` run without approval.
+
+# Tests
+
+Coverage includes traversal, absolute paths outside the roots, symlink escapes,
+dangling-symlink leaves, unlink resolving the link rather than its target,
+chained and substituted commands, empty allowlists, a path swapped for a symlink
+after approval, creating a new file not counting as a change, and a vanished file
+failing verification.
+
+# Related
+
+- [Invariants](/invariants.md#path-containment) — the rules this implements.
+- [Tools module](/modules/tools.md) — the callers.

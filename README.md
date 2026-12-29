@@ -235,13 +235,18 @@ These are real and should not be papered over.
 - **Toolchains outside the mount plan are unreachable.** `$HOME` is
   read-only, so installs into it fail; a toolchain shadowed by a mount in a
   non-standard location may not be found.
-- **Approval is not a race-free capability.** A path is resolved, then may wait
-  for human approval before use. Directory-handle based access
-  (`openat2`/`cap-std`) would close that window and is not used yet.
+- **Approval narrows the race window without closing it.** A resolved path's
+  device and inode are recorded, and re-checked immediately before the write,
+  edit, or delete, so a swapped symlink or a replaced file is refused. A race
+  between that final check and the syscall is still possible; directory-handle
+  access (`openat2` with `RESOLVE_BENEATH`, or `cap-std`) would close it and is
+  not used yet.
 - **Linux only** for the console: the isolation depends on bubblewrap and
   unprivileged user namespaces.
-- **Text only.** Image, audio, and `resource_link` prompt blocks are ignored,
-  and client-supplied MCP servers are not connected.
+- **Text, but resource links are passed through.** `resource_link` prompt
+  blocks reach the model as `[resource: name <uri>]` so it can read or fetch
+  them itself; image and audio blocks are reported as ignored. Client-supplied
+  MCP servers are not connected.
 - **`research` is fan-out, not search.** It parallelises questions the model
   writes; it has no crawler, no ranking, and no deduplication across branches.
 - **Endpoint quirks are configured, not detected.** `temperature`,
@@ -251,7 +256,9 @@ These are real and should not be papered over.
   `max_tokens_field = "max_completion_tokens"`, and consider
   `echo_reasoning = false`.
 - **Estimation, not tokenisation.** Compaction triggers on a character-based
-  estimate that omits the system prompt and tool schemas, so it is a heuristic.
+  estimate that now includes the system prompt and tool schemas, but it is
+  still an estimate. A provider context-overflow error also triggers one
+  forced compaction and retry.
 
 
 ## Development

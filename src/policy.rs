@@ -175,6 +175,60 @@ impl Workspace {
         Ok(candidate)
     }
 
+    /// The device and inode of `path`, without following a final symlink.
+    /// `None` means the entry does not exist, which is expected for a create.
+    fn identity(path: &Path) -> Result<Option<(u64, u64)>> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
+        }
+    }
+
+    /// Detects a resolved path being swapped out between the containment check
+    /// and its use.
+    ///
+    /// `resolve` runs, the user is asked for approval, and only then does the
+    /// tool touch the file — a window in which another process could replace a
+    /// component with a symlink pointing outside the workspace. Call this after
+    /// the approval and immediately before the operation: it re-checks that the
+    /// path is still inside a root and that no entry along it changed.
+    pub fn verify_unchanged(&self, path: &Path, expected: Option<(u64, u64)>) -> Result<()> {
+        match Self::identity(path)? {
+            Some(actual) if Some(actual) == expected => {}
+            Some(_) => bail!(
+                "{} changed after it was approved; refusing to continue",
+                path.display()
+            ),
+            None if expected.is_none() => {}
+            None => bail!("{} disappeared after it was approved", path.display()),
+        }
+        // The entry that will be written is a real file or directory now, so
+        // canonicalising it validates every component the write will traverse.
+        let parent = match path.parent() {
+            Some(parent) => parent,
+            None => path,
+        };
+        let real_parent = if parent.exists() {
+            parent
+                .canonicalize()
+                .with_context(|| format!("resolving {}", parent.display()))?
+        } else {
+            // The parent is created by the tool itself; validate the root side.
+            path.ancestors()
+                .find(|candidate| candidate.exists())
+                .and_then(|existing| existing.canonicalize().ok())
+                .ok_or_else(|| anyhow::anyhow!("no existing ancestor for {}", path.display()))?
+        };
+        self.ensure_inside(&real_parent)?;
+        self.ensure_inside(path)
+    }
+
+    pub fn snapshot(&self, path: &Path) -> Result<Option<(u64, u64)>> {
+        Self::identity(path)
+    }
+
     fn ensure_inside(&self, target: &Path) -> Result<()> {
         if self.roots.iter().any(|root| target.starts_with(root)) {
             return Ok(());
@@ -438,5 +492,62 @@ mod tests {
     fn empty_allowlist_allows_nothing() {
         assert!(!command_allowlisted(&[], "ls"));
         assert!(!command_allowlisted(&[String::new()], "ls"));
+    }
+
+    #[test]
+    fn detects_a_path_swapped_after_approval() {
+        let workspace_dir = tempdir();
+        let outside = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+
+        let target = workspace_dir.join("notes.md");
+        std::fs::write(&target, "original").unwrap();
+        let resolved = workspace.resolve("notes.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+        assert!(before.is_some());
+
+        // Simulate the race: the approved file is replaced by a symlink that
+        // leaves the workspace before the write happens.
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(outside.join("stolen"), &target).unwrap();
+
+        let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn creating_a_new_file_is_not_a_change() {
+        let workspace_dir = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+        let resolved = workspace.resolve("fresh.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+        assert!(before.is_none());
+        workspace.verify_unchanged(&resolved, before).unwrap();
+    }
+
+    #[test]
+    fn a_vanished_file_fails_verification() {
+        let workspace_dir = tempdir();
+        let workspace = Workspace::new(&workspace_dir, &[]).unwrap();
+        let target = workspace_dir.join("gone.md");
+        std::fs::write(&target, "x").unwrap();
+        let resolved = workspace.resolve("gone.md").unwrap();
+        let before = workspace.snapshot(&resolved).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let error = workspace.verify_unchanged(&resolved, before).unwrap_err();
+        assert!(error.to_string().contains("disappeared"), "{error}");
+    }
+
+    fn tempdir() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "acp-harness-policy-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
     }
 }

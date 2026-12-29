@@ -1,0 +1,113 @@
+---
+type: Module Reference
+title: acp module
+description: The ACP server adapter — sessions, prompt handling, permission requests, streaming updates, and session load.
+resource: src/acp/mod.rs
+tags: [acp, protocol, module]
+timestamp: 2026-12-29T16:59:55Z
+---
+
+# Purpose
+
+`src/acp/mod.rs` is the only module that knows the Agent Client Protocol exists.
+It maps ACP onto the harness and keeps every protocol type out of the layers
+below.
+
+# Surfaces
+
+| Entry point | Role |
+|---|---|
+| `serve(config)` | Builds the `Agent` with its handlers and connects over stdio |
+| `transport()` | `Stdio`, with `HARNESS_WIRE_LOG=1` echoing every JSON-RPC line to stderr |
+| `AcpSink` | Implements the agent's `Sink` trait by sending `session/update` chunks |
+| `AcpApprover` | Implements `Approver` by sending `session/request_permission` |
+
+# Handlers
+
+| ACP method | Kind | Behaviour |
+|---|---|---|
+| `initialize` | request | Replies with the protocol version, `agent_info`, `prompt_capabilities`, and `load_session(persist)` |
+| `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token |
+| `session/load` | request | Restores a persisted transcript and **replays it** to the client as notifications |
+| `session/prompt` | request | `spawn`s the turn and returns immediately |
+| `session/cancel` | notification | Cancels the session's cancellation token |
+
+# What a `Session` holds
+
+```
+Session {
+    id,                         // uuid, the ACP SessionId
+    workspace,                  // containment roots for every tool
+    turn: Arc<Mutex<()>>,       // one turn at a time per session
+    state: Mutex<ConversationState>,
+    cancel: StdMutex<CancellationToken>,   // replaced with a fresh token per turn
+    always_allowed: Arc<StdMutex<HashSet<_>>>,  // remembered "always allow" choices
+}
+```
+
+The turn mutex serialises turns within a session; the cancel token is deliberately
+*swapped* rather than reused, because a cancelled token stays cancelled forever.
+Both decisions are load-bearing — see [invariants](/invariants.md#the-acp-permission-deadlock).
+
+# Prompt handling
+
+```
+handle_prompt
+  ├ extract_text(blocks)      → text + rendered resource links
+  ├ lock the turn slot        → one turn per session
+  ├ arm a fresh cancel token
+  ├ build AcpApprover + AcpSink + ToolRegistry
+  ├ connection.spawn(turn)    → returns from the handler NOW
+  └ on completion: map the harness StopReason to the ACP StopReason
+```
+
+Stop reason mapping:
+
+| Harness | ACP |
+|---|---|
+| `EndTurn` | `EndTurn` |
+| `MaxIterations` | `MaxTurnRequests` |
+| `MaxTokens` | `MaxTokens` |
+| `Cancelled` | `Cancelled` |
+| `Refusal` | `Refusal` |
+
+# Content blocks
+
+`extract_text` accepts text, and renders `resource_link` blocks as
+`[resource: name <uri> (mime) — description]` so the model can read or fetch them
+itself. Images and audio cannot be represented in a text prompt, so they are
+counted and reported in a trailing note rather than silently dropped. A prompt
+made only of unsupported blocks is an error, not an empty turn.
+
+# Permission requests
+
+`AcpApprover::approve` sends `session/request_permission` with `allow_once`,
+`allow_always`, and `reject_once` options, honouring
+`console.approval_timeout_secs`. A timeout refuses the action; it never hangs the
+turn. An `allow_always` choice is recorded per session so the same request does
+not prompt twice.
+
+The response payload is **nested** because `RequestPermissionOutcome` is serde
+`tag = "outcome"`:
+
+```json
+{"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+```
+
+# Session load and replay
+
+ACP keeps no transcript on the client side, so `session/load` re-sends the stored
+history as `session/update` notifications before responding. It also returns
+immediately — replay is a notification stream, not something that should hold the
+dispatch loop.
+
+# Tests
+
+`src/acp/mod.rs` unit tests cover `extract_text` (text, resource links, ignored
+blocks, empty prompt) and stop-reason mapping. End-to-end coverage lives in
+`scripts/acp_smoke.py`; see [build and test](/operations/build-and-test.md).
+
+# Related
+
+- [Architecture](/architecture.md) — where this module sits in the stack.
+- [Agent module](/modules/agent.md) — what `run_turn` does.

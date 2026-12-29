@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId, NewSessionRequest,
-    NewSessionResponse, PermissionOption,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId,
+    NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome, SessionId,
     SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallId,
@@ -713,14 +713,29 @@ fn summarise_args(raw: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-/// Flattens a prompt to text. Non-text blocks are noted rather than dropped
-/// silently.
+/// Flattens a prompt to text.
+///
+/// Text becomes the prompt body. Resource links are required to be supported
+/// for every agent by ACP, so they are rendered as a `name <uri>` reference the
+/// model can pass to `read_file` or `fetch_url` instead of being dropped. Images
+/// and audio are noted rather than silently ignored.
 fn extract_text(blocks: &[ContentBlock]) -> Result<String, String> {
     let mut parts = Vec::new();
     let mut skipped = 0usize;
     for block in blocks {
         match block {
             ContentBlock::Text(text) => parts.push(text.text.clone()),
+            ContentBlock::ResourceLink(link) => {
+                let mut rendered = format!("[resource: {} <{}>", link.name, link.uri);
+                if let Some(mime) = &link.mime_type {
+                    rendered.push_str(&format!(" ({mime})"));
+                }
+                if let Some(description) = &link.description {
+                    rendered.push_str(&format!(" — {description}"));
+                }
+                rendered.push(']');
+                parts.push(rendered);
+            }
             _ => skipped += 1,
         }
     }
@@ -740,6 +755,7 @@ fn extract_text(blocks: &[ContentBlock]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{ImageContent, ResourceLink};
 
     #[test]
     fn extracts_text_blocks() {
@@ -752,8 +768,30 @@ mod tests {
 
     #[test]
     fn reports_ignored_non_text_blocks() {
-        let blocks = vec![ContentBlock::Text(TextContent::new("hi"))];
-        assert_eq!(extract_text(&blocks).unwrap(), "hi");
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("hi")),
+            ContentBlock::Image(ImageContent::new("", "image/png")),
+        ];
+        let text = extract_text(&blocks).unwrap();
+        assert!(text.starts_with("hi"), "{text}");
+        assert!(text.contains("1 non-text block(s)"), "{text}");
+    }
+
+    #[test]
+    fn renders_resource_links_instead_of_dropping_them() {
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("review this")),
+            ContentBlock::ResourceLink(ResourceLink::new(
+                "config.rs",
+                "file:///workspace/src/config.rs",
+            )),
+        ];
+        let text = extract_text(&blocks).unwrap();
+        assert!(text.contains("review this"), "{text}");
+        assert!(
+            text.contains("[resource: config.rs <file:///workspace/src/config.rs>]"),
+            "{text}"
+        );
     }
 
     #[test]

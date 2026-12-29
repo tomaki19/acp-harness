@@ -83,14 +83,28 @@ impl LlmClient {
     /// One blocking completion. Used for compaction summaries, where streaming
     /// would only add noise.
     pub async fn complete(&self, request: &ChatRequest) -> Result<AssistantTurn> {
+        self.complete_cancellable(request, &CancellationToken::new()).await
+    }
+
+    /// As [`LlmClient::complete`], but abortable.
+    ///
+    /// Compaction runs inside a turn, so it must respect the same cancellation:
+    /// a user who cancels should not wait for a summariser that has no idea.
+    pub async fn complete_cancellable(
+        &self,
+        request: &ChatRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AssistantTurn> {
         let mut request = request.clone();
         request.stream = false;
-        let response = self
-            .decorate(self.http.post(self.endpoint()))
-            .json(&request)
-            .send()
-            .await
-            .with_context(|| format!("POST {}", self.endpoint()))?;
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = self
+                .decorate(self.http.post(self.endpoint()))
+                .json(&request)
+                .send() => result.with_context(|| format!("POST {}", self.endpoint()))?,
+        };
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {

@@ -9,6 +9,7 @@
 //!   messages are summarised into a single summary block and dropped.
 
 use anyhow::Result;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Limits;
 use crate::llm::{ChatRequest, LlmClient, Message};
@@ -30,9 +31,14 @@ impl ConversationState {
         Self::default()
     }
 
-    /// Rough token usage of the message history.
-    pub fn estimated_tokens(&self) -> usize {
-        self.messages.iter().map(Message::estimated_tokens).sum::<usize>()
+    /// Rough token usage of everything sent on every request.
+    ///
+    /// `fixed_overhead` is the system prompt plus the tool schemas: they are
+    /// sent each turn and were previously left out, which made compaction
+    /// trigger too late and the context overflow.
+    pub fn estimated_tokens(&self, fixed_overhead: usize) -> usize {
+        fixed_overhead
+            + self.messages.iter().map(Message::estimated_tokens).sum::<usize>()
             + self.notes.as_ref().map_or(0, |n| n.len() / 4)
             + self.summary.as_ref().map_or(0, |s| s.len() / 4)
     }
@@ -62,8 +68,10 @@ pub async fn maybe_compact(
     limits: &Limits,
     llm: &LlmClient,
     model: &str,
+    fixed_overhead: usize,
+    cancel: &CancellationToken,
 ) -> Result<Compaction> {
-    let used = state.estimated_tokens();
+    let used = state.estimated_tokens(fixed_overhead);
     let trigger = (limits.context_budget as f32 * limits.compact_threshold) as usize;
     if used <= trigger {
         return Ok(Compaction::NotNeeded);
@@ -78,8 +86,18 @@ pub async fn maybe_compact(
     let dropped: Vec<Message> = state.messages.drain(..split).collect();
     let dropped_count = dropped.len();
 
-    let summary = match summarise(llm, model, &dropped, state.summary.as_deref()).await {
+    let summary = match summarise(llm, model, &dropped, state.summary.as_deref(), cancel).await {
         Ok(summary) => summary,
+        Err(error) if error.to_string() == crate::llm::CANCELLED => {
+            // The user cancelled. Put the messages back: this is not a failure
+            // to fall back from, it is a turn that is ending.
+            let restored = state.summary.clone();
+            let mut messages = dropped;
+            messages.extend(std::mem::take(&mut state.messages));
+            state.messages = messages;
+            state.summary = restored;
+            return Ok(Compaction::NotNeeded);
+        }
         Err(error) => {
             // Never lose the run because the summariser failed: fall back to a
             // mechanical digest and keep going.
@@ -90,6 +108,25 @@ pub async fn maybe_compact(
 
     state.summary = Some(summary.clone());
     Ok(Compaction::Compacted { dropped: dropped_count, summary_len: summary.len() })
+}
+
+/// Whether an error means the request exceeded the model's context window.
+///
+/// Servers word this differently; the check is deliberately broad because the
+/// response to it (compact harder, retry once) is safe and cheap.
+pub fn is_context_overflow(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "maximum context",
+        "context window",
+        "too many tokens",
+        "reduce the length",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 /// Index at which the tail may be kept without orphaning a tool result.
@@ -129,6 +166,7 @@ async fn summarise(
     model: &str,
     dropped: &[Message],
     previous: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<String> {
     let mut transcript = String::new();
     for message in dropped {
@@ -159,9 +197,12 @@ async fn summarise(
         tools: Vec::new(),
         stream: false,
         temperature: Some(0.0),
-        token_limit: Some(crate::llm::TokenLimit::named("max_tokens", 1500)),
+        token_limit: Some(crate::llm::TokenLimit::named("max_tokens", 3000)),
     };
-    let turn = llm.complete(&request).await?;
+    // A fixed cap can be consumed entirely by reasoning on some models, which
+    // would leave no summary text and force the mechanical fallback. Give the
+    // summariser room, and require text rather than accepting an empty turn.
+    let turn = llm.complete_cancellable(&request, cancel).await?;
     let text = turn.content.trim().to_string();
     if text.is_empty() {
         anyhow::bail!("summariser returned no text");
@@ -305,8 +346,18 @@ mod tests {
         let limits = Limits { context_budget: 100_000, ..Limits::default() };
         // A client that would fail if called.
         let llm = LlmClient::new(&crate::config::LlmConfig::default()).unwrap();
-        let result = maybe_compact(&mut state, &limits, &llm, "m").await.unwrap();
+        let result = maybe_compact(
+            &mut state,
+            &limits,
+            &llm,
+            "m",
+            0,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result, Compaction::NotNeeded);
         assert_eq!(state.messages.len(), 1);
     }
 }
+

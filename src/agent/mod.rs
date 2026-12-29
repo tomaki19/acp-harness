@@ -183,8 +183,30 @@ impl Agent {
             iterations += 1;
 
             // Context upkeep happens before the call, so the request we build
-            // is the one that was measured.
-            match maybe_compact(state, limits, &self.llm, &self.config.llm.model).await {
+            // is the one that was measured. The system prompt and tool schemas
+            // are counted too: they are sent on every request and are not part
+            // of the message list.
+            let tools = registry.definitions();
+            let overhead = crate::llm::Message::system(
+                prompt::system_prompt(
+                    registry.workspace().primary(),
+                    state.notes.as_deref(),
+                    state.summary.as_deref(),
+                ),
+            )
+            .estimated_tokens()
+                + serde_json::to_string(&tools).map(|json| json.len() / 4).unwrap_or(0);
+
+            match maybe_compact(
+                state,
+                limits,
+                &self.llm,
+                &self.config.llm.model,
+                overhead,
+                cancel,
+            )
+            .await
+            {
                 Ok(Compaction::NotNeeded) => {}
                 Ok(Compaction::Compacted { dropped, summary_len }) => {
                     tracing::info!(dropped, summary_len, "compacted context");
@@ -196,26 +218,67 @@ impl Agent {
                 }
             }
 
-            let request = ChatRequest {
-                model: self.config.llm.model.clone(),
-                messages: self.assemble(state, registry),
-                tools: registry.definitions(),
-                stream: true,
-                temperature: self.config.llm.temperature,
-                token_limit: self
-                    .config
-                    .llm
-                    .max_tokens
-                    .map(|tokens| TokenLimit::named(&self.config.llm.max_tokens_field, tokens)),
-            };
+            let request = self.build_request(state, registry, tools);
 
-            let streamed = self
+            let mut streamed = self
                 .llm
                 .stream(&request, cancel, &mut |event| match event {
                     LlmEvent::Text(delta) => sink.text(&delta),
                     LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
                 })
                 .await;
+
+            // The estimate is a heuristic, so the endpoint is the authority on
+            // whether the context fits. Recover once by compacting harder.
+            let overflowed = match &streamed {
+                Err(error) => context::is_context_overflow(error),
+                Ok(_) => false,
+            };
+            if overflowed {
+                let error = match streamed {
+                    Err(error) => error,
+                    Ok(_) => unreachable!("checked above"),
+                };
+                tracing::warn!(%error, "context overflow reported by the endpoint; compacting and retrying");
+                let harder = Limits {
+                    compact_threshold: 0.0,
+                    keep_recent_messages: limits.keep_recent_messages.min(4),
+                    ..limits.clone()
+                };
+                match maybe_compact(
+                    state,
+                    &harder,
+                    &self.llm,
+                    &self.config.llm.model,
+                    overhead,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(Compaction::Compacted { dropped, summary_len }) => {
+                        sink.compacted(dropped, summary_len);
+                        let retry = self.build_request(state, registry, registry.definitions());
+                        streamed = self
+                            .llm
+                            .stream(&retry, cancel, &mut |event| match event {
+                                LlmEvent::Text(delta) => sink.text(&delta),
+                                LlmEvent::Reasoning(delta) => sink.reasoning(&delta),
+                            })
+                            .await;
+                    }
+                    Ok(Compaction::NotNeeded) => {
+                        return Err(error.context(
+                            "context is full but nothing further can be compacted",
+                        ));
+                    }
+                    Err(compact_error) => {
+                        return Err(error.context(format!(
+                            "context overflow, and re-compaction failed: {compact_error}"
+                        )));
+                    }
+                }
+                // `streamed` now holds the retry's result and falls through.
+            }
 
             let turn = match streamed {
                 Ok(turn) => turn,
@@ -389,6 +452,27 @@ impl Agent {
                 .await?;
             Ok((result.text, result.stop_reason))
         })
+    }
+
+    /// Builds the request sent to the model.
+    fn build_request(
+        &self,
+        state: &ConversationState,
+        registry: &ToolRegistry,
+        tools: Vec<crate::llm::ToolDefinition>,
+    ) -> ChatRequest {
+        ChatRequest {
+            model: self.config.llm.model.clone(),
+            messages: self.assemble(state, registry),
+            tools,
+            stream: true,
+            temperature: self.config.llm.temperature,
+            token_limit: self
+                .config
+                .llm
+                .max_tokens
+                .map(|tokens| TokenLimit::named(&self.config.llm.max_tokens_field, tokens)),
+        }
     }
 
     /// Builds the message list: system prompt (with notes and summary) then

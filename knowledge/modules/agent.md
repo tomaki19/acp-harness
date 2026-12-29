@@ -1,0 +1,154 @@
+---
+type: Module Reference
+title: agent module
+description: The turn loop — model calls, tool dispatch, context compaction, notes, subagent delegation, peer delegation, and research fan-out.
+resource: src/agent/
+tags: [agent, loop, module]
+timestamp: 2026-12-29T16:59:55Z
+---
+
+# Files
+
+| File | Contents |
+|---|---|
+| `agent/mod.rs` | `Agent`, `run_turn`, `drive`, tool-call dispatch, subagents, peers, research |
+| `agent/context.rs` | `ConversationState`, token estimation, `maybe_compact`, `is_context_overflow` |
+| `agent/prompt.rs` | The system prompt, assembled per turn |
+| `agent/session.rs` | `SessionStore` — on-disk transcripts |
+
+# Entry point
+
+```rust
+pub async fn run_turn(
+    &self,
+    state: &mut ConversationState,
+    registry: &ToolRegistry,
+    approver: Arc<dyn Approver>,
+    prompt: &str,
+    sink: &dyn EventSink,
+    cancel: &CancellationToken,
+) -> Result<TurnResult>
+```
+
+`run_turn` pushes the user message, increments the turn counter, calls `drive`,
+then persists the session **whatever the outcome** — a failed or cancelled turn's
+partial work is still the truth about that session.
+
+`drive` is shared by top-level turns and subagents so both behave identically.
+
+# The loop
+
+Per iteration, up to `limits.max_iterations` (default 80):
+
+1. `context::maybe_compact` — summarise old messages if over budget.
+2. `build_request` — system prompt (with notes and summary) plus history, plus
+   tool definitions.
+3. `llm.stream` — text and reasoning deltas go to the sink as they arrive.
+   A context-overflow error is caught here and retried once (below).
+4. If the turn carries tool calls, dispatch each one and push the results as
+   `role: "tool"` messages; loop again.
+5. Otherwise return with the stop reason.
+
+Finish reasons are handled before tool calls: `length` returns `MaxTokens` and
+`content_filter` returns `Refusal`, both after pushing the partial assistant
+message so the transcript matches what the user saw.
+
+# Compaction
+
+See the `context.rs` section below and
+[invariants](/invariants.md#context).
+
+- Triggers when `estimated_tokens(fixed_overhead) > context_budget * compact_threshold`
+  (default 65% of 131072).
+- `fixed_overhead` is the system prompt plus every tool schema. Omitting it made
+  the estimate wrong by thousands of tokens.
+- The split point never lands inside a tool exchange: `safe_split_index` walks
+  back past `role: "tool"` messages and past an assistant message that issued
+  calls.
+- Dropped messages are summarised by the model into a handover note; if
+  summarisation fails, a mechanical digest is used instead, because losing the run
+  is worse than a terse summary.
+- On cancellation the messages are **restored** and the function returns
+  `NotNeeded`: cancellation is a turn ending, not a summariser failure.
+
+## Overflow retry
+
+The estimate is a heuristic; the endpoint is the authority. If the endpoint
+reports a context-overflow error, the loop compacts once with
+`compact_threshold: 0.0` and `keep_recent_messages.min(4)`, then retries the
+request a single time. If nothing further can be dropped, it returns the original
+error with an explanation. It does not loop.
+
+`is_context_overflow` is deliberately broad — servers word this differently
+("context length", "maximum context", "too many tokens", "prompt is too long") —
+because the response is cheap and safe.
+
+# Tool dispatch
+
+`update_notes`, `delegate`, `research`, and `task` are handled inside the agent
+because they need conversation state or the registry. Everything else goes to
+`ToolRegistry::execute`.
+
+Malformed JSON in `call.function.arguments` becomes a tool *error* with the raw
+arguments attached, not a turn failure — the model can correct itself.
+
+## `update_notes` — externalised context
+
+Replaces `state.notes`, which is injected into the system prompt every turn. This
+is why compaction cannot lose it.
+
+## `task` — orchestrator and workers
+
+Spawns a subagent via `registry.for_subagent()` (depth + 1) with its own empty
+`ConversationState`, a brief, and a `NullSink`. Refused at
+`limits.subagent_depth` (default 2).
+
+**A subagent that stopped for any reason other than `EndTurn` did not finish.**
+Its output is returned as a tool *error* with the partial text clearly marked as
+not a completed result. Silently reporting partial text is how a harness
+manufactures fake success.
+
+## `delegate` — agent-to-agent
+
+Prompts another ACP agent as a peer subprocess (`src/acp_client.rs`) with the
+peer's `command` + `args`, forwarding permission requests. Off by default:
+`delegate.peers` is empty, so no peer is advertised. Same rule as `task` — a peer
+whose stop reason is not `end_turn` is reported as an error.
+
+## `research` — brute-force fan-out
+
+`fan_out` sends model-written sub-questions in parallel (`research.concurrency`,
+default 4), bounded by `research.max_branches` (default 4) and
+`research.branch_timeout_secs` (default 240), and collates an excerpt
+(`branch_excerpt_chars`, default 1200) from each. A branch that fails is reported
+as a failure, never as a finding of "nothing there".
+
+# context.rs
+
+| Item | Notes |
+|---|---|
+| `ConversationState { messages, summary, notes, turns, .. }` | `summary` and `notes` live outside `messages` |
+| `estimated_tokens(fixed_overhead)` | character-based estimate plus the fixed overhead |
+| `maybe_compact(state, limits, llm, model, fixed_overhead, cancel)` | returns `NotNeeded` or `Compacted { dropped, summary_len }` |
+| `is_context_overflow(&anyhow::Error) -> bool` | broad needle match on the error text |
+| `safe_split_index(messages, keep)` | never splits a tool exchange |
+
+# session.rs
+
+`SessionStore` writes `SessionRecord` + `PersistedState` (messages, summary,
+notes, turns, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
+best-effort (a warning, not a failure), `load` returns the state plus cwd and
+message count, and `list` powers session discovery. Gated by
+`session.persist` (default true); `initialize` advertises `load_session` with the
+same flag.
+
+# Tests
+
+Unit tests in `agent/` cover compaction boundaries, cancellation restore,
+overflow detection, prompt assembly, and session round-trips. Live behaviour is
+exercised by `scripts/acp_smoke.py`.
+
+# Related
+
+- [LLM module](/modules/llm.md) — the client `stream` calls.
+- [Tools module](/modules/tools.md) — what `execute` gates and runs.
