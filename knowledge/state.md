@@ -3,7 +3,7 @@ type: Project State
 title: Current state
 description: Branch, commit, test status, and what remains open, as of the last knowledge-base update.
 tags: [status, handover]
-timestamp: 2026-12-29T19:25:00Z
+timestamp: 2026-12-29T19:45:00Z
 ---
 
 # Where the work stands
@@ -60,6 +60,15 @@ placeholder; the user supplies the real key. Until then every request to
 Mistral will be refused. Use the profile with
 `acp-harness --config ~/.config/acp-harness/config-mistral.toml` or the
 `HARNESS_CONFIG` variable.
+
+Both profiles are registered in Paseo (`~/.paseo/config.json` under
+`agents.providers`) as `acp-harness` and `acp-harness-mistral`, each running
+the binary with its own `--config`. `paseo provider diagnostic acp-harness`
+reports Ready. A launch through Paseo exposed that Paseo pins a model by
+sending `session/set_model`, which the vendored ACP SDK predates; the harness
+now acknowledges that and `session/set_mode` instead of failing the launch
+(commit `c27cb2e`). The model id chosen in the Paseo UI is recorded but not
+obeyed — the harness's model comes from its config file.
 
 Verified: `--check` passes against Lemonade (streaming and tool calling), the
 Mistral config parses with the key redacted in `--print-config`, and a full ACP

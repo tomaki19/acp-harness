@@ -27,4 +27,6 @@
   as a versioned, sha256-stamped .tar.gz with an install script, verified by
   installing to a scratch prefix.* **Update**: Recorded the machine-local installation: `~/.local/bin/acp-harness`,
   the Lemonade default profile, and a Mistral profile whose API key is a
-  placeholder for the user to fill.
+  placeholder for the user to fill.* **Update**: Registered the harness in Paseo as two providers and made it
+  tolerate `session/set_model` and `session/set_mode`, which newer clients send
+  at launch.
