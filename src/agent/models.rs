@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures_util::future::join_all;
 
+use super::ModelBinding;
 use crate::config::{Config, LlmConfig, VirtualModelConfig};
 
 /// The detection timeout per backend. A dead endpoint must not hold startup
@@ -151,8 +152,8 @@ fn virtual_entries(config: &Config, known: &[ModelEntry]) -> Vec<ModelEntry> {
             continue;
         }
         let roles = model_ids(definition);
-        if let Some(id) = roles.iter().find(|id| config.split_model_id(id).is_none()) {
-            tracing::warn!(name, model = id, "virtual model names no known backend; skipping it");
+        if let Some(id) = roles.iter().find(|id| ModelBinding::resolve(config, id).is_none()) {
+            tracing::warn!(name, model = id, "virtual model names a model that cannot be used; skipping it");
             continue;
         }
         for id in roles {

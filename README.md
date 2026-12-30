@@ -166,7 +166,7 @@ advisor is asked when
 
 - the driver calls the `consult` tool, which it only has with an advisor,
 - three tool calls in a row fail, or the same call returns the same result three
-  times in one turn,
+  times in one turn without progress in between,
 - a decision model judges a new request to be hard, or, after every ten steps,
   judges the work to be stuck.
 

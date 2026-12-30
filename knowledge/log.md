@@ -7,6 +7,9 @@
   [agent](/modules/agent.md#virtual-models), [config](/modules/config.md),
   [tools](/modules/tools.md), [architecture](/architecture.md),
   [invariants](/invariants.md) and [state](/state.md).
+* **Update**: An independent review of virtual models found only low-severity
+  points. Fixed: a refusal not ending a row of failures, a tiny brief without its
+  question, and repeated successful checks after edits counting as stuck.
 * **Create**: Added `AGENTS.md` support (`agent/instructions.rs`) and agent
   skills (`agent/skills.rs`, the `skill` tool). Documented in
   [agent](/modules/agent.md#project-instructions), [tools](/modules/tools.md),

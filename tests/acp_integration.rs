@@ -663,6 +663,17 @@ fn a_failing_advisor_does_not_end_the_turn() {
 }
 
 #[test]
+fn a_tiny_brief_still_has_the_question() {
+    let local = MockOpenAi::start(vec![call("consult", r#"{"question": "WHY?"}"#)], vec![]);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let ws = workspace("tiny-brief");
+    let config = virtual_config(&local, &remote, &format!("{ADVISOR}max_context_tokens = 0\n"));
+    let (mut harness, session) = start_virtual(&local, ws.path(), &config);
+    harness.prompt(&session, "choose");
+    assert!(last_message(&remote.bodies()[0]).contains("WHY?"));
+}
+
+#[test]
 fn subagents_cannot_consult() {
     let ask = || call("consult", r#"{"question": "?"}"#);
     for (tool, arguments) in

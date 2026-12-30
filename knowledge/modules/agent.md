@@ -82,7 +82,9 @@ newest steps. Calls count when sent, in `ConversationState::advice_calls`, which
 persisted. Any failure is a tool error, and the turn goes on.
 
 **Triggers.** `StuckDetector` needs no model: three failures in a row, or the same
-call with the *same result* three times. A refusal by the user is not a failure.
+call with the *same result* three times. A successful file change forgets successful
+results, so tests that pass again after each edit do not count; the same error does.
+A refusal by the user is not a failure.
 `decide::needs_help` asks for the difficulty once per prompt, and for progress
 after every tenth iteration. It is not asked once a limit rules out advice.
 

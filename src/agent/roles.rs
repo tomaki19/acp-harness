@@ -108,3 +108,17 @@ impl Roles {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_question_can_have_its_own_model() {
+        let mut decisions = DecisionsConfig::for_model("default/general");
+        decisions.stuck = Some("default/special".into());
+        let roles = DecisionRoles::resolve(&Config::default(), &decisions).unwrap();
+        assert_eq!(roles.binding(Question::Difficulty).model, "general");
+        assert_eq!(roles.binding(Question::Stuck).model, "special");
+    }
+}

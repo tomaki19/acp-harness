@@ -75,7 +75,8 @@ approval, containment, or sandbox decision may read `AGENTS.md` or a skill.
 # Virtual models
 
 - **Without `[[virtual_models]]` the requests do not change.** Pinned by
-  `requests_are_unchanged_without_virtual_models`.
+  `requests_are_unchanged_without_virtual_models`. (One general fix came with it: an
+  empty `api_key` sends no `Authorization` header instead of an empty one.)
 - **A decision never reaches approval, containment, or the sandbox.** It only
   chooses whether the advisor is asked.
 - **No decision means local.** An unclear, slow, or failed answer must never cost a

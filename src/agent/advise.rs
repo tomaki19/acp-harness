@@ -22,6 +22,9 @@ pub const CONSULT: &str = "consult";
 /// Failed calls in a row, or identical calls in a turn, that mean "stuck".
 const STUCK_AFTER: usize = 3;
 
+/// Below this the question itself would not fit.
+const MIN_BRIEF_TOKENS: usize = 500;
+
 const ADVISOR_PROMPT: &str = "You advise a coding agent that runs on a smaller model. It has tools \
     and will act on your answer; you have none, and see only the brief below. Answer the question \
     directly: name the likely cause or the best option, then the concrete next steps, with file \
@@ -74,7 +77,7 @@ pub async fn consult(
         model: binding.model.clone(),
         messages: vec![
             Message::system(ADVISOR_PROMPT),
-            Message::user(brief(state, question, role.limits.max_context_tokens)),
+            Message::user(brief(state, question, role.limits.max_context_tokens.max(MIN_BRIEF_TOKENS))),
         ],
         tools: Vec::new(),
         stream: true,
@@ -105,6 +108,7 @@ pub async fn consult(
             };
             ToolOutcome::ok(format!("{}\n\n[{}, {tokens}]", turn.content.trim(), binding.model))
         }
+        Err(_) if cancel.is_cancelled() => ToolOutcome::err("cancelled before the advisor answered"),
         Err(error) => {
             ToolOutcome::err(format!("the advisor could not be reached: {error}. Continue on your own."))
         }
@@ -226,27 +230,42 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     format!("{}{GAP}{}", &text[..head], &text[tail..])
 }
 
+#[derive(Debug, Default)]
+struct Seen {
+    times: usize,
+    /// Whether a change to the files makes it worth asking again.
+    outdated_by_changes: bool,
+}
+
 /// Notices that a turn goes in circles, without asking any model.
 #[derive(Debug, Default)]
 pub struct StuckDetector {
     failures: usize,
-    /// How often each call returned the same thing. The result is part of the
-    /// key: running the tests again after an edit is normal work.
-    seen: HashMap<u64, usize>,
+    /// How often each call returned the same thing.
+    seen: HashMap<u64, Seen>,
 }
 
 impl StuckDetector {
     /// Notes a finished call. Returns the reason when the turn looks stuck.
     pub fn record(&mut self, call: &ToolCall, outcome: &ToolOutcome) -> Option<&'static str> {
-        // The user saying no is a decision, not a failure.
+        // The user saying no is a decision, not a failure, and a new situation.
         if outcome.rejected {
+            self.failures = 0;
             return None;
+        }
+        // Checking again after an edit is normal work, as long as it succeeds.
+        // The same error after each edit is not.
+        let changes =
+            matches!(call.function.name.as_str(), "write_file" | "edit_file" | "remove_path");
+        if changes && !outcome.is_error {
+            self.seen.retain(|_, seen| !seen.outdated_by_changes);
         }
         let mut hasher = DefaultHasher::new();
         (&call.function.name, &call.function.arguments, &outcome.output).hash(&mut hasher);
-        let repeats = self.seen.entry(hasher.finish()).or_default();
-        *repeats += 1;
-        let repeated = *repeats >= STUCK_AFTER;
+        let seen = self.seen.entry(hasher.finish()).or_default();
+        seen.times += 1;
+        seen.outdated_by_changes = !changes && !outcome.is_error;
+        let repeated = seen.times >= STUCK_AFTER;
 
         self.failures = if outcome.is_error { self.failures + 1 } else { 0 };
         if self.failures >= STUCK_AFTER {
@@ -297,6 +316,32 @@ mod tests {
         let after_edits =
             ["3 failed", "2 failed", "1 failed", "ok"].map(|text| ("cargo test", ToolOutcome::ok(text)));
         assert!(!stuck(after_edits.to_vec()));
+    }
+
+    #[test]
+    fn a_refusal_ends_a_row_of_failures() {
+        let err = || ToolOutcome::err("x");
+        assert!(!stuck(vec![
+            ("a", err()),
+            ("b", err()),
+            ("c", ToolOutcome::rejected("no")),
+            ("d", err()),
+        ]));
+    }
+
+    #[test]
+    fn checking_again_after_an_edit_is_normal_unless_it_keeps_failing() {
+        let run = |result: ToolOutcome| {
+            let mut detector = StuckDetector::default();
+            (0..4).any(|n| {
+                let mut edit = call(&format!("edit {n}"));
+                edit.function.name = "edit_file".into();
+                detector.record(&edit, &ToolOutcome::ok("edited"));
+                detector.record(&call("cargo test"), &result).is_some()
+            })
+        };
+        assert!(!run(ToolOutcome::ok("42 passed")));
+        assert!(run(ToolOutcome::err("1 failed")));
     }
 
     #[test]
