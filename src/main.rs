@@ -264,10 +264,15 @@ async fn check_endpoint(config: Config) -> ExitCode {
         temperature: Some(0.0),
         token_limit: Some(acp_harness::llm::TokenLimit::named(
             &config.llm.max_tokens_field,
-            128,
+            // Room for a model that reasons before it calls.
+            2048,
         )),
     };
     match client.stream(&probe, &cancel, &mut |_event| {}).await {
+        Ok(turn) if turn.tool_calls.is_empty() && turn.finish_reason.as_deref() == Some("length") => {
+            eprintln!("undecided: the answer was cut off before any tool call");
+            return ExitCode::FAILURE;
+        }
         Ok(turn) if turn.tool_calls.is_empty() => {
             eprintln!("no tool calls returned; the model may not support them");
             return ExitCode::FAILURE;
