@@ -2,6 +2,8 @@
 
 ## 2026-12-30
 
+* **Update**: Answers sent as a list of parts lost their first words; fixed and
+  noted in [llm](/modules/llm.md#endpoint-quirks). Found with a remote advisor.
 * **Create**: Added virtual models (`agent/roles.rs`, `agent/decide.rs`,
   `agent/advise.rs`, `--check-decisions`). Documented in
   [agent](/modules/agent.md#virtual-models), [config](/modules/config.md),

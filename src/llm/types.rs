@@ -198,13 +198,58 @@ pub struct ChunkChoice {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(from = "WireDelta")]
 pub struct Delta {
-    #[serde(default)]
     pub content: Option<String>,
-    #[serde(default)]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
     pub tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+/// A delta as sent. `content` is a string or a list of typed parts.
+#[derive(Deserialize)]
+struct WireDelta {
+    #[serde(default)]
+    content: Value,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+impl From<WireDelta> for Delta {
+    fn from(wire: WireDelta) -> Self {
+        let (text, thinking) = split_content(&wire.content);
+        let some = |text: String| (!text.is_empty()).then_some(text);
+        Self {
+            content: some(text),
+            reasoning_content: wire.reasoning_content.or(some(thinking)),
+            tool_calls: wire.tool_calls,
+        }
+    }
+}
+
+/// Splits message content into text and thinking.
+///
+/// Some reasoning models answer in parts: `{"type": "text", "text": ..}` and
+/// `{"type": "thinking", "thinking": [..text parts..]}`, both in one list.
+pub(crate) fn split_content(content: &Value) -> (String, String) {
+    let (mut text, mut thinking) = (String::new(), String::new());
+    match content {
+        Value::String(whole) => text.push_str(whole),
+        Value::Array(parts) => {
+            for part in parts {
+                if let Some(inner) = part.get("thinking") {
+                    let (inner, nested) = split_content(inner);
+                    thinking.push_str(&inner);
+                    thinking.push_str(&nested);
+                } else if let Some(inner) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(inner);
+                }
+            }
+        }
+        _ => {}
+    }
+    (text, thinking)
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,6 +467,27 @@ mod tests {
                 arguments: args.map(str::to_owned),
             }),
         }
+    }
+
+    /// Seen live: the part list that ends the thinking also starts the answer,
+    /// so skipping it cut off the first words.
+    #[test]
+    fn content_parts_are_split_into_text_and_thinking() {
+        let mut acc = TurnAccumulator::default();
+        for delta in [
+            r#"{"content": ""}"#,
+            r#"{"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "hm"}]}]}"#,
+            r#"{"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "."}]},
+                            {"type": "text", "text": "Hi! How"}]}"#,
+            r#"{"content": " are you?"}"#,
+            r#"{"content": null}"#,
+        ] {
+            let chunk = format!(r#"{{"choices": [{{"delta": {delta}}}]}}"#);
+            acc.apply(serde_json::from_str(&chunk).unwrap());
+        }
+        let turn = acc.finish();
+        assert_eq!(turn.content, "Hi! How are you?");
+        assert_eq!(turn.reasoning, "hm.");
     }
 
     #[test]

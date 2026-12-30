@@ -59,6 +59,11 @@ and its message survive to the caller.
 
 # Endpoint quirks
 
+**Content may be a list of parts.** Some reasoning models send `thinking` and `text`
+parts instead of a string. `split_content` handles both forms, streamed or not. The
+part list that ends the thinking also holds the first words of the answer, so skipping
+it loses them.
+
 Model families disagree about what they accept. These are configuration, not
 detection — the harness does not probe for the right combination.
 

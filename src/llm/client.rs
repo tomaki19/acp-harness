@@ -10,7 +10,9 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::LlmConfig;
-use crate::llm::types::{AssistantTurn, ChatChunk, ChatRequest, TurnAccumulator};
+use crate::llm::types::{
+    AssistantTurn, ChatChunk, ChatRequest, TurnAccumulator, split_content,
+};
 
 /// Incremental model output, delivered while the response streams in.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,16 +126,12 @@ impl LlmClient {
             .context("completion response had no choices[0].message")?;
 
         let mut turn = AssistantTurn::default();
-        turn.content = message
-            .get("content")
-            .and_then(|c| c.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let (content, thinking) = split_content(&message["content"]);
+        turn.content = content;
         turn.reasoning = message
             .get("reasoning_content")
             .and_then(|c| c.as_str())
-            .unwrap_or_default()
-            .to_string();
+            .map_or(thinking, str::to_string);
         turn.finish_reason = value
             .pointer("/choices/0/finish_reason")
             .and_then(|r| r.as_str())

@@ -15,8 +15,8 @@ generated:
 | Branch | `main` |
 | Latest feature | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
 | Before that | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 151 unit + 24 integration, 0 failing |
-| Clippy | three pre-existing warnings (8-arg `execute_call`, complex `Pin` type, field reassignment in `llm/client.rs`) |
+| Tests | 152 unit + 24 integration, 0 failing |
+| Clippy | two known warnings (8-arg `execute_call`, complex `Pin` type) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
 The eight agent shapes were implemented in `a6a4e1a`; see
@@ -66,8 +66,10 @@ The harness is installed for the user and configured in two profiles:
 | Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
 | Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
 
-The Mistral profile no longer holds the placeholder key; whether its key works has
-not been tested. Use the profile with
+A third profile, `config-orchestrated.toml`, defines `virtual/inkling-glm`: the local
+Inkling model drives, `qwen3.5-4b-FLM` decides, `zai-glm-5-3` at Mistral advises.
+
+The Mistral profile's key works. Use the profile with
 `acp-harness --config ~/.config/acp-harness/config-mistral.toml` or the
 `HARNESS_CONFIG` variable.
 
