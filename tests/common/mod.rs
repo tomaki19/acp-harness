@@ -32,6 +32,8 @@ pub enum StreamStep {
 pub enum JsonStep {
     /// An assistant message with this content.
     Text(String),
+    /// Response headers at once, but no body for this long.
+    Stall(Duration),
 }
 
 pub struct MockOpenAi {
@@ -150,6 +152,14 @@ fn serve_connection(
         let step = json_script.lock().unwrap().pop_front();
         let payload = match step {
             Some(JsonStep::Text(text)) => json_completion(&text),
+            Some(JsonStep::Stall(time)) => {
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 1000\r\n\r\n",
+                );
+                std::thread::sleep(time);
+                return;
+            }
             None => json_completion("summary of the handover"),
         };
         let head = format!(

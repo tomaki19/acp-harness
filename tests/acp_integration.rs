@@ -681,3 +681,140 @@ fn subagents_cannot_consult() {
         assert_eq!(remote.request_count(), 0, "{tool}");
     }
 }
+
+/// An advisor, and decisions made by the backend `small`.
+fn decision_config(local: &MockOpenAi, remote: &MockOpenAi, small: &MockOpenAi) -> String {
+    let extra = format!(
+        "{ADVISOR}[virtual_models.decisions]\nmodel = \"small/tiny\"\n\n\
+         [[backends]]\nname = \"small\"\nbase_url = \"{}\"\n",
+        small.base_url()
+    );
+    virtual_config(local, remote, &extra)
+}
+
+fn answers(texts: &[&str]) -> MockOpenAi {
+    let steps = texts.iter().map(|text| common::JsonStep::Text(text.to_string())).collect();
+    MockOpenAi::start(vec![], steps)
+}
+
+/// Whether any update shows `text`.
+fn shows(harness: &Harness, text: &str) -> usize {
+    harness.updates.iter().filter(|update| update.to_string().contains(text)).count()
+}
+
+#[test]
+fn an_easy_prompt_stays_local() {
+    let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
+    let small = answers(&["easy"]);
+    let ws = workspace("easy");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    let turn = harness.prompt(&session, "rename a variable");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(small.bodies()[0]["model"], "tiny");
+    assert!(last_message(&small.bodies()[0]).contains("rename a variable"));
+    assert_eq!((local.request_count(), remote.request_count()), (1, 0));
+    assert_eq!(shows(&harness, "[difficulty: easy, decided by tiny]"), 1);
+}
+
+#[test]
+fn a_hard_prompt_gets_advice_first() {
+    let local = MockOpenAi::start(vec![], vec![]);
+    let remote = MockOpenAi::start(vec![StreamStep::Text("START WITH X".into())], vec![]);
+    let small = answers(&["hard"]);
+    let ws = workspace("hard");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    harness.prompt(&session, "redesign it");
+    assert_eq!((local.request_count(), remote.request_count()), (1, 1));
+    assert!(last_message(&remote.bodies()[0]).contains("redesign it"));
+    assert!(last_message(&local.bodies()[0]).contains("START WITH X"), "before the first step");
+}
+
+#[test]
+fn an_unclear_decision_stays_local() {
+    let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
+    let small = answers(&["maybe"]);
+    let ws = workspace("unclear");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    let turn = harness.prompt(&session, "do it");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!((small.request_count(), remote.request_count()), (1, 0));
+}
+
+#[test]
+fn decisions_switch_off_after_three_failures() {
+    let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
+    // A usable answer in between starts the count again.
+    let small = answers(&["maybe", "easy", "maybe", "maybe", "maybe", "hard"]);
+    let ws = workspace("off");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    let mut texts = String::new();
+    for _ in 0..7 {
+        texts.push_str(&harness.prompt(&session, "do it").text);
+    }
+    assert_eq!((small.request_count(), remote.request_count()), (5, 0));
+    assert_eq!(texts.matches("decisions are off").count(), 1, "{texts}");
+}
+
+#[test]
+fn the_stuck_question_is_asked_every_ten_iterations() {
+    let ws = workspace("progress");
+    let steps = (0..12).map(|n| {
+        write(ws.path(), &format!("{n}.txt"), &format!("file {n}"));
+        call("read_file", &format!(r#"{{"path": "{n}.txt"}}"#))
+    });
+    let local = MockOpenAi::start(steps.collect(), vec![]);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let small = answers(&["easy", "stuck"]);
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    harness.prompt(&session, "read them all");
+    assert_eq!(small.request_count(), 2, "one per prompt, one after ten steps");
+    assert!(last_message(&small.bodies()[1]).contains("file 9"));
+    assert_eq!(remote.request_count(), 1);
+    assert_eq!(local.request_count(), 13);
+}
+
+#[test]
+fn cancelling_a_pending_decision_ends_the_turn() {
+    let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
+    let small =
+        MockOpenAi::start(vec![], vec![common::JsonStep::Stall(Duration::from_secs(20))]);
+    let ws = workspace("cancel-decision");
+    let config = decision_config(&local, &remote, &small)
+        .replace("model = \"small/tiny\"\n", "model = \"small/tiny\"\ntimeout_secs = 15\n");
+    let (mut harness, session) = start_virtual(&local, ws.path(), &config);
+    let id = harness.request(
+        "session/prompt",
+        serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "go" }] }),
+    );
+    let started = std::time::Instant::now();
+    while small.request_count() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "no decision was asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.notify("session/cancel", serde_json::json!({ "sessionId": session }));
+    let started = std::time::Instant::now();
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!((local.request_count(), remote.request_count()), (0, 0));
+}
+
+#[test]
+fn decisions_do_not_replace_approval() {
+    let local = MockOpenAi::start(
+        vec![call("write_file", r#"{"path": "a.txt", "content": "x"}"#)],
+        vec![],
+    );
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let small = answers(&["easy"]);
+    let ws = workspace("approval");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    harness.prompt(&session, "write a file");
+    assert_eq!(harness.permissions_answered, 1);
+}

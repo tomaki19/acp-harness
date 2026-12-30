@@ -22,6 +22,7 @@ use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
 use self::advise::{CONSULT, StuckDetector};
 use self::context::{Compaction, ConversationState, maybe_compact};
+use self::decide::Question;
 use self::instructions::ProjectInstructions;
 use self::models::ModelCatalog;
 use self::roles::Roles;
@@ -32,6 +33,9 @@ use self::roles::Roles;
 /// summary text and forcing the mechanical fallback, so this is deliberately
 /// generous rather than minimal.
 const SUMMARISER_MAX_TOKENS: u32 = 3000;
+
+/// How often a decision model is asked whether the work still gets anywhere.
+const CHECK_PROGRESS_EVERY: usize = 10;
 
 /// Coarse classification used by clients to render tool activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +290,15 @@ impl Agent {
         // branches follow the same instructions as the top level.
         let mut instructions =
             ProjectInstructions::load(registry.workspace(), &self.config, &state.instruction_dirs);
+
+        // A decision is only worth asking for while it can lead to advice.
+        if let (Some(decisions), Some(advisor)) = (&roles.decisions, &roles.advisor)
+            && advise::limit_reached(advisor, state, advice_used).is_none()
+            && decide::needs_help(decisions, state, Question::Difficulty, sink, cancel).await
+        {
+            let reason = "the request looks hard";
+            advise::fetch(advisor, state, &mut advice_used, reason, sink, cancel).await;
+        }
 
         loop {
             if cancel.is_cancelled() {
@@ -561,10 +574,19 @@ impl Agent {
             if let Some(role) = &roles.advisor
                 && iterations < limits.max_iterations
                 && !cancel.is_cancelled()
-                && let Some(reason) = stuck
             {
+                let limit = advise::limit_reached(role, state, advice_used);
+                if stuck.is_none()
+                    && limit.is_none()
+                    && iterations.is_multiple_of(CHECK_PROGRESS_EVERY)
+                    && let Some(decisions) = &roles.decisions
+                    && decide::needs_help(decisions, state, Question::Stuck, sink, cancel).await
+                {
+                    stuck = Some("the work does not seem to get anywhere");
+                }
+                let Some(reason) = stuck else { continue };
                 detector.reset();
-                match advise::limit_reached(role, state, advice_used) {
+                match limit {
                     None => {
                         advise::fetch(role, state, &mut advice_used, reason, sink, cancel).await;
                     }

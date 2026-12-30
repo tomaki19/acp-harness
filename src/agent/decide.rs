@@ -12,11 +12,19 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use tokio_util::sync::CancellationToken;
 
-use super::ModelBinding;
+use super::context::ConversationState;
+use super::roles::DecisionRoles;
+use super::{EventSink, ModelBinding, advise};
 use crate::llm::{ChatRequest, Message, TokenLimit};
 
 /// Leaves room for a model that thinks before it answers.
 const MAX_ANSWER_TOKENS: u32 = 512;
+
+/// Unusable answers in a row after which a session stops asking.
+const GIVE_UP_AFTER: usize = 3;
+
+/// What a small model gets to read, in estimated tokens.
+const SITUATION_TOKENS: usize = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
@@ -63,6 +71,67 @@ impl Question {
                  at random.\n\n\
                  Reply with one word: progressing or stuck."
             }
+        }
+    }
+}
+
+/// Whether the decision model says that help is needed. Shows the decision, and
+/// says no whenever there is none.
+pub async fn needs_help(
+    roles: &DecisionRoles,
+    state: &mut ConversationState,
+    question: Question,
+    sink: &dyn EventSink,
+    cancel: &CancellationToken,
+) -> bool {
+    if state.decision_failures >= GIVE_UP_AFTER || cancel.is_cancelled() {
+        return false;
+    }
+    let binding = match question {
+        Question::Difficulty => &roles.difficulty,
+        Question::Stuck => &roles.stuck,
+    };
+    let (name, model) = (question.name(), &binding.model);
+    match ask(binding, question, &situation(state, question), roles.timeout, cancel).await {
+        Ok(answer) => {
+            state.decision_failures = 0;
+            sink.reasoning(&format!("[{name}: {answer}, decided by {model}]\n"));
+            answer != question.answers()[0]
+        }
+        // The user ended the turn; that says nothing about the model.
+        Err(_) if cancel.is_cancelled() => false,
+        Err(error) => {
+            state.decision_failures += 1;
+            tracing::warn!(%error, model, question = name, "no usable decision");
+            sink.reasoning(&format!("[{name}: undecided, no usable answer from {model}]\n"));
+            if state.decision_failures >= GIVE_UP_AFTER {
+                sink.text(&format!(
+                    "\n[decisions are off for this session: {model} gave no usable answer \
+                     {GIVE_UP_AFTER} times in a row]\n"
+                ));
+            }
+            false
+        }
+    }
+}
+
+/// What the decision model reads.
+fn situation(state: &ConversationState, question: Question) -> String {
+    match question {
+        Question::Stuck => advise::brief(state, "", SITUATION_TOKENS),
+        Question::Difficulty => {
+            let text = |message: &Message| message.content.clone().unwrap_or_default();
+            let mut messages = state.messages.iter().rev();
+            let request = messages.find(|message| message.role == "user").map(text);
+            // "Yes, do that" means nothing without what came before it.
+            let before = messages.find(|message| {
+                message.role == "assistant" && !text(message).trim().is_empty()
+            });
+            let mut out = String::new();
+            if let Some(before) = before {
+                out = format!("The assistant's last answer:\n{}\n\n", advise::clip(&text(before), 1000));
+            }
+            out + "The user's request:\n" + &advise::clip(&request.unwrap_or_default(), 4000)
         }
     }
 }

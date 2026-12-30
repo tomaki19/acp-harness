@@ -212,7 +212,7 @@ fn render_step(message: &Message) -> String {
 
 /// Shortens to at most `max` bytes. The end keeps the larger share, because
 /// that is where an error is.
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     const GAP: &str = " […] ";
     if text.len() <= max {
         return text.to_string();
