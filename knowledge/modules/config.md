@@ -35,6 +35,7 @@ value. `temperature` is `None` by default for exactly this reason.
 | `max_tokens` | unset | Server default |
 | `max_tokens_field` | `max_tokens` | `max_completion_tokens` for OpenAI reasoning models |
 | `echo_reasoning` | `true` | Some endpoints reject `reasoning_content` in history |
+| `report_usage` | `true` | Sends `stream_options.include_usage`; false for endpoints that refuse it. A backend can override it |
 | `request_timeout_secs` | 3600 | A long local generation can exceed any sane request timeout |
 | `read_timeout_secs` | 120 | The useful knob for slow models: gap between chunks |
 | `max_retries` | 3 | Retries only before any output was emitted |

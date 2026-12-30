@@ -42,6 +42,7 @@ For endpoints whose models are picky about request fields:
 # `temperature` is unset by default; set it only for models that accept it.
 max_tokens_field = "max_completion_tokens"
 echo_reasoning = false         # do not replay reasoning into history
+report_usage = false           # do not ask for token counts (`stream_options`)
 ```
 
 Configuration lives in `$XDG_CONFIG_HOME/acp-harness/config.toml`. Run
@@ -61,6 +62,12 @@ for ACP agents:
 Everything human-readable goes to stderr. Set `HARNESS_LOG=info` for structured
 logs and `HARNESS_WIRE_LOG=1` to mirror every JSON-RPC line — the fastest way to
 diagnose a client integration.
+
+**Usage.** After every model step the client is sent how full the context is
+(`usage_update`). The response to a prompt carries the tokens of the whole turn in
+`usage`, counting every model call: subagents, compaction, and the decisions and
+advice of a virtual model. Counts come from the endpoint and are left out if it
+reports none; the context figure is then an estimate. Cost is not reported.
 
 `scripts/acp_smoke.py` is a minimal client that performs the full round trip
 (initialize, session/new, prompt, streamed updates, an answered permission

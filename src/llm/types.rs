@@ -169,14 +169,43 @@ impl AssistantTurn {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+/// Token counts as the endpoint reports them, or a sum of several.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    #[serde(default)]
-    pub prompt_tokens: u32,
-    #[serde(default)]
-    pub completion_tokens: u32,
-    #[serde(default)]
-    pub total_tokens: u32,
+    /// All input, including `cached_tokens`.
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+impl Usage {
+    /// Reads a `usage` object. `None` when it holds no counts: servers add
+    /// fields and nulls of their own, which must never fail a response.
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
+        let count = |path: &str| value.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        let (prompt, completion) = (count("/prompt_tokens"), count("/completion_tokens"));
+        let usage = Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: count("/total_tokens").max(prompt + completion),
+            cached_tokens: count("/prompt_tokens_details/cached_tokens"),
+        };
+        (usage.total_tokens > 0).then_some(usage)
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        self.cached_tokens += other.cached_tokens;
+    }
+}
+
+fn lenient_usage<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Usage>, D::Error> {
+    Ok(Usage::from_json(&Value::deserialize(from)?))
 }
 
 // ---- Streaming chunk shapes ----
@@ -185,7 +214,7 @@ pub struct Usage {
 pub struct ChatChunk {
     #[serde(default)]
     pub choices: Vec<ChunkChoice>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_usage")]
     pub usage: Option<Usage>,
 }
 
@@ -466,6 +495,22 @@ mod tests {
                 name: name.map(str::to_owned),
                 arguments: args.map(str::to_owned),
             }),
+        }
+    }
+
+    #[test]
+    fn odd_usage_never_costs_the_chunk_it_came_with() {
+        for (usage, total) in [
+            (r#"null"#, None),
+            (r#"{}"#, None),
+            (r#"{"prompt_tokens": null, "completion_tokens": 3}"#, Some(3)),
+            (r#"{"prompt_tokens": 5, "completion_tokens": 3, "prompt_tokens_details": null}"#, Some(8)),
+            (r#""none""#, None),
+        ] {
+            let chunk = format!(r#"{{"choices": [{{"delta": {{"content": "hi"}}}}], "usage": {usage}}}"#);
+            let chunk: ChatChunk = serde_json::from_str(&chunk).expect(usage);
+            assert_eq!(chunk.usage.map(|usage| usage.total_tokens), total, "{usage}");
+            assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hi"));
         }
     }
 

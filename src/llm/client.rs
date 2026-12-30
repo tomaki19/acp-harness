@@ -3,15 +3,17 @@
 //! Only the subset this harness needs: streaming chat completions, a
 //! non-streaming call for summarisation, and a model listing for diagnostics.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::LlmConfig;
 use crate::llm::types::{
-    AssistantTurn, ChatChunk, ChatRequest, TurnAccumulator, split_content,
+    AssistantTurn, ChatChunk, ChatRequest, TurnAccumulator, Usage, split_content,
 };
 
 /// Incremental model output, delivered while the response streams in.
@@ -28,6 +30,32 @@ pub enum LlmEvent {
 pub struct LlmClient {
     http: reqwest::Client,
     config: LlmConfig,
+    meter: UsageMeter,
+}
+
+/// Adds up the tokens of every call made with it. Clones share the count.
+#[derive(Debug, Clone, Default)]
+pub struct UsageMeter(Arc<Mutex<Usage>>);
+
+impl UsageMeter {
+    fn record(&self, turn: &AssistantTurn) {
+        if let Some(usage) = turn.usage {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) += usage;
+        }
+    }
+
+    pub fn total(&self) -> Usage {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A streamed request, which must ask for token counts to get them.
+#[derive(Serialize)]
+struct Streamed<'a> {
+    #[serde(flatten)]
+    request: &'a ChatRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
 }
 
 impl LlmClient {
@@ -38,7 +66,13 @@ impl LlmClient {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .context("building HTTP client")?;
-        Ok(Self { http, config: config.clone() })
+        Ok(Self { http, config: config.clone(), meter: UsageMeter::default() })
+    }
+
+    /// Counts the tokens of this client's calls on `meter`.
+    pub fn metered(mut self, meter: &UsageMeter) -> Self {
+        self.meter = meter.clone();
+        self
     }
 
     fn endpoint(&self) -> String {
@@ -156,6 +190,8 @@ impl LlmClient {
                 });
             }
         }
+        turn.usage = value.get("usage").and_then(Usage::from_json);
+        self.meter.record(&turn);
         Ok(turn)
     }
 
@@ -215,10 +251,13 @@ impl LlmClient {
         on_event: &mut (dyn FnMut(LlmEvent) + Send),
         emitted: &mut bool,
     ) -> Result<AssistantTurn> {
+        let stream_options =
+            self.config.report_usage.then(|| serde_json::json!({ "include_usage": true }));
+        let request = Streamed { request, stream_options };
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(cancelled()),
-            result = self.decorate(self.http.post(self.endpoint())).json(request).send() => {
+            result = self.decorate(self.http.post(self.endpoint())).json(&request).send() => {
                 result.with_context(|| format!("POST {}", self.endpoint()))?
             }
         };
@@ -295,7 +334,9 @@ impl LlmClient {
             tracing::warn!("stream ended without a finish_reason or [DONE] marker");
         }
 
-        Ok(accumulator.finish())
+        let turn = accumulator.finish();
+        self.meter.record(&turn);
+        Ok(turn)
     }
 }
 

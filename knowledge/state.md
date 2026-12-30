@@ -15,7 +15,7 @@ generated:
 | Branch | `main` |
 | Latest feature | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
 | Before that | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 152 unit + 24 integration, 0 failing |
+| Tests | 153 unit + 26 integration, 0 failing |
 | Clippy | two known warnings (8-arg `execute_call`, complex `Pin` type) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
@@ -100,7 +100,7 @@ duplicate branch answers. The honest limits that remain:
   and the reason the SSRF guard and workspace roots carry weight.
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is 24 scenarios**, not exhaustive: no two concurrent
+- **Integration coverage is 26 scenarios**, not exhaustive: no two concurrent
   sessions yet, and no image or audio prompt path. Extending
   `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 

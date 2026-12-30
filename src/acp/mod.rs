@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use agent_client_protocol::JsonRpcRequest;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
@@ -24,7 +25,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectOptions, SessionConfigOptionValue, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallContent, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus, UsageUpdate,
 };
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::{Agent, Client, Result as AcpResult, Stdio};
@@ -37,6 +38,7 @@ use crate::agent::models::ModelCatalog;
 use crate::agent::{Agent as HarnessAgent, EventSink, StopReason as HarnessStop, ToolCallView, ToolCategory};
 use crate::config::Config;
 use crate::policy::Workspace;
+use crate::llm::Usage;
 use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
 
 /// One ACP session.
@@ -174,6 +176,10 @@ impl EventSink for AcpSink {
         self.reasoning(&format!(
             "[context compacted: {dropped} messages summarised into {summary_len} bytes]"
         ));
+    }
+
+    fn context_used(&self, used: u64, size: u64) {
+        self.send(SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)));
     }
 
     fn notes_updated(&self, notes: &str) {
@@ -382,8 +388,8 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: PromptRequest,
-                        responder: Responder<PromptResponse>,
+            async move |PromptWithUsage(request): PromptWithUsage,
+                        responder: Responder<serde_json::Value>,
                         connection: ConnectionTo<Client>| {
                 handle_prompt(&prompt_server, request, connection, responder)
             },
@@ -528,6 +534,30 @@ fn model_config_option(catalog: &ModelCatalog, selected: &str) -> SessionConfigO
     .description("Model served by the harness's configured backends")
 }
 
+/// `session/prompt`, answered with plain JSON.
+///
+/// Clients read a turn's token counts from `usage` in the response. The typed
+/// response has no such field, and the library drops what it does not know.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
+#[request(method = "session/prompt", response = serde_json::Value)]
+#[serde(transparent)]
+struct PromptWithUsage(PromptRequest);
+
+/// The response to a prompt. Unknown counts are left out, not sent as zero.
+fn prompt_response(stop: StopReason, usage: Usage) -> AcpResult<serde_json::Value> {
+    let mut response = serde_json::to_value(PromptResponse::new(stop))
+        .map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+    if usage.total_tokens > 0 {
+        response["usage"] = serde_json::json!({
+            "totalTokens": usage.total_tokens,
+            "inputTokens": usage.prompt_tokens,
+            "outputTokens": usage.completion_tokens,
+            "cachedReadTokens": usage.cached_tokens,
+        });
+    }
+    Ok(response)
+}
+
 /// Handles `session/prompt`.
 ///
 /// This returns *immediately*: the turn runs in a task spawned on the
@@ -539,7 +569,7 @@ fn handle_prompt(
     server: &Arc<Server>,
     request: PromptRequest,
     connection: ConnectionTo<Client>,
-    responder: Responder<PromptResponse>,
+    responder: Responder<serde_json::Value>,
 ) -> AcpResult<()> {
     let Some(session) = server.session(&request.session_id) else {
         return responder.respond_with_internal_error(format!(
@@ -550,7 +580,9 @@ fn handle_prompt(
 
     let prompt = match extract_text(&request.prompt) {
         Ok(text) if !text.trim().is_empty() => text,
-        Ok(_) => return responder.respond(PromptResponse::new(StopReason::EndTurn)),
+        Ok(_) => {
+            return responder.respond(prompt_response(StopReason::EndTurn, Usage::default())?);
+        }
         Err(message) => return responder.respond_with_internal_error(message),
     };
 
@@ -622,13 +654,14 @@ fn handle_prompt(
                     stop = ?turn.stop_reason,
                     "turn finished"
                 );
-                PromptResponse::new(match turn.stop_reason {
+                let stop = match turn.stop_reason {
                     HarnessStop::EndTurn => StopReason::EndTurn,
                     HarnessStop::MaxIterations => StopReason::MaxTurnRequests,
                     HarnessStop::MaxTokens => StopReason::MaxTokens,
                     HarnessStop::Cancelled => StopReason::Cancelled,
                     HarnessStop::Refusal => StopReason::Refusal,
-                })
+                };
+                prompt_response(stop, turn.usage)?
             }
             Err(error) => {
                 tracing::error!(session = %session.id.0, %error, "turn failed");

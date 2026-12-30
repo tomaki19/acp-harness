@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::ModelBinding;
 use super::decide::Question;
+use crate::llm::UsageMeter;
 use crate::config::{AdvisorConfig, Config, DecisionsConfig, VirtualModelConfig};
 
 #[derive(Clone)]
@@ -75,6 +76,19 @@ impl Roles {
             decisions: None,
             advisor: None,
         }
+    }
+
+    /// Counts the tokens of every role on `meter`.
+    pub fn metered(mut self, meter: &UsageMeter) -> Self {
+        let mut bindings = vec![&mut self.driver, &mut self.summariser, &mut self.subagent];
+        if let Some(decisions) = &mut self.decisions {
+            bindings.extend([&mut decisions.difficulty, &mut decisions.stuck]);
+        }
+        bindings.extend(self.advisor.as_mut().map(|advisor| &mut advisor.binding));
+        for binding in bindings {
+            binding.client = binding.client.clone().metered(meter);
+        }
+        self
     }
 
     /// The roles of a subagent: one model, no decisions, and no advisor, so

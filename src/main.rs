@@ -341,6 +341,8 @@ model = "Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL"
 max_tokens_field = "max_tokens"
 # Some endpoints reject an assistant message carrying reasoning_content.
 echo_reasoning = true
+# Ask for token counts. Set false for an endpoint that rejects `stream_options`.
+report_usage = true
 request_timeout_secs = 600
 
 [limits]

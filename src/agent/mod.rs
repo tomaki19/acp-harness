@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Limits, LlmConfig};
-use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit};
+use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit, Usage, UsageMeter};
 use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
 use self::advise::{CONSULT, StuckDetector};
@@ -67,6 +67,8 @@ pub trait EventSink: Send + Sync {
     fn tool_finished(&self, call: &ToolCallView, outcome: &ToolOutcome);
     /// Emitted when context was compacted, so the client can show it.
     fn compacted(&self, dropped: usize, summary_len: usize);
+    /// The driver's context after a step: tokens in use, and the window.
+    fn context_used(&self, used: u64, size: u64);
     /// Emitted when the agent replaced its notes.
     fn notes_updated(&self, notes: &str);
 }
@@ -80,6 +82,7 @@ impl EventSink for NullSink {
     fn tool_started(&self, _call: &ToolCallView) {}
     fn tool_finished(&self, _call: &ToolCallView, _outcome: &ToolOutcome) {}
     fn compacted(&self, _dropped: usize, _summary_len: usize) {}
+    fn context_used(&self, _used: u64, _size: u64) {}
     fn notes_updated(&self, _notes: &str) {}
 }
 
@@ -114,6 +117,9 @@ pub struct TurnResult {
     /// Last assistant text of the turn.
     pub text: String,
     pub iterations: usize,
+    /// Tokens of every model call of the turn, subagents included. Zero when
+    /// no endpoint reported any.
+    pub usage: Usage,
 }
 
 pub struct Agent {
@@ -242,8 +248,12 @@ impl Agent {
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
-        let roles = self.roles(model);
-        let result = self.drive(state, registry, approver, sink, cancel, &roles).await;
+        let meter = UsageMeter::default();
+        let roles = self.roles(model).metered(&meter);
+        let mut result = self.drive(state, registry, approver, sink, cancel, &roles).await;
+        if let Ok(turn) = &mut result {
+            turn.usage = meter.total();
+        }
 
         // Persist whatever happened, including a failed or cancelled turn: the
         // partial work is still the truth about this session.
@@ -306,6 +316,7 @@ impl Agent {
                     stop_reason: StopReason::Cancelled,
                     text: last_text,
                     iterations,
+                    usage: Usage::default(),
                 });
             }
             if iterations >= limits.max_iterations {
@@ -317,6 +328,7 @@ impl Agent {
                     stop_reason: StopReason::MaxIterations,
                     text: last_text,
                     iterations,
+                    usage: Usage::default(),
                 });
             }
             iterations += 1;
@@ -437,6 +449,7 @@ impl Agent {
                             stop_reason: StopReason::Cancelled,
                             text: last_text,
                             iterations,
+                            usage: Usage::default(),
                         });
                     }
                     Ok(Compaction::NotNeeded) => {
@@ -460,10 +473,18 @@ impl Agent {
                         stop_reason: StopReason::Cancelled,
                         text: last_text,
                         iterations,
+                        usage: Usage::default(),
                     });
                 }
                 Err(error) => return Err(error),
             };
+
+            // The endpoint's own count, or the estimate that compaction uses.
+            let used = turn.usage.map_or_else(
+                || state.estimated_tokens(overhead) as u64,
+                |usage| usage.total_tokens,
+            );
+            sink.context_used(used, limits.context_budget as u64);
 
             if !turn.content.trim().is_empty() {
                 last_text = turn.content.clone();
@@ -477,6 +498,7 @@ impl Agent {
                         stop_reason: StopReason::MaxTokens,
                         text: last_text,
                         iterations,
+                        usage: Usage::default(),
                     });
                 }
                 Some("content_filter") => {
@@ -486,6 +508,7 @@ impl Agent {
                         stop_reason: StopReason::Refusal,
                         text: last_text,
                         iterations,
+                        usage: Usage::default(),
                     });
                 }
                 _ => {}
@@ -503,6 +526,7 @@ impl Agent {
                     stop_reason: StopReason::EndTurn,
                     text: last_text,
                     iterations,
+                    usage: Usage::default(),
                 });
             }
 
@@ -517,6 +541,7 @@ impl Agent {
                         stop_reason: StopReason::Cancelled,
                         text: last_text,
                         iterations,
+                        usage: Usage::default(),
                     });
                 }
                 let mut view = describe_call(call);

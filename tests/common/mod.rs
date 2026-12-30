@@ -139,6 +139,10 @@ fn serve_connection(
             // care about later answers should not need to script each one.
             None => (200, sse_text("done")),
         };
+        let payload = match parsed.pointer("/stream_options/include_usage") {
+            Some(serde_json::Value::Bool(true)) if status == 200 => with_usage(payload),
+            _ => payload,
+        };
         let reason = if status == 200 { "OK" } else { "Bad Request" };
         let head = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
@@ -236,6 +240,23 @@ fn sse_tool_call(name: &str, arguments: &str) -> Vec<u8> {
     out.push_str(&sse_frame(serde_json::json!({}), "tool_calls"));
     out.push_str("data: [DONE]\n\n");
     out.into_bytes()
+}
+
+/// Adds the token counts, as endpoints do on request: in a chunk of their own,
+/// after the finish reason.
+fn with_usage(stream: Vec<u8>) -> Vec<u8> {
+    let usage = serde_json::json!({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": { "cached_tokens": 40 },
+        },
+    });
+    let done = "data: [DONE]\n\n";
+    let stream = String::from_utf8(stream).expect("utf-8");
+    stream.replace(done, &format!("data: {usage}\n\n{done}")).into_bytes()
 }
 
 fn overflow_body() -> String {

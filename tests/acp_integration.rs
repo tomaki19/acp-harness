@@ -539,7 +539,7 @@ fn requests_are_unchanged_without_virtual_models() {
     for body in &bodies {
         let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["messages", "model", "stream", "tools"]);
+        assert_eq!(keys, ["messages", "model", "stream", "stream_options", "tools"]);
         assert_eq!(body["model"], "mock-model");
         let tools = body["tools"].as_array().unwrap();
         assert!(tools.iter().all(|tool| tool["function"]["name"] != "consult"));
@@ -831,4 +831,62 @@ fn decisions_do_not_replace_approval() {
         start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
     harness.prompt(&session, "write a file");
     assert_eq!(harness.permissions_answered, 1);
+}
+
+// ------------------------------------------------------------------- usage
+
+/// Runs one prompt and returns the raw result and the context updates.
+fn usage_of(harness: &mut Harness, session: &str) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let id = harness.request(
+        "session/prompt",
+        serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "go" }] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(60));
+    let updates = harness.updates.iter().filter(|u| u["sessionUpdate"] == "usage_update");
+    (response["result"].clone(), updates.cloned().collect())
+}
+
+#[test]
+fn a_turn_reports_context_and_tokens_of_every_model_call() {
+    let mock = MockOpenAi::start(vec![call("task", r#"{"prompt": "look"}"#)], vec![]);
+    let ws = workspace("usage");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let (result, updates) = usage_of(&mut harness, &session);
+
+    // Parent, subagent, parent: the subagent's tokens cost just as much.
+    assert_eq!(mock.request_count(), 3);
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        result["usage"],
+        serde_json::json!({
+            "totalTokens": 330, "inputTokens": 300, "outputTokens": 30, "cachedReadTokens": 120
+        })
+    );
+    // The meter shows the parent's context only, once per parent step.
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    for update in &updates {
+        assert_eq!((update["used"].as_u64(), update["size"].as_u64()), (Some(110), Some(100000)));
+    }
+
+    // Each turn counts for itself.
+    let (result, _) = usage_of(&mut harness, &session);
+    assert_eq!(result["usage"]["totalTokens"], 110);
+}
+
+/// For endpoints that refuse the field. The context is then an estimate, and
+/// token counts are left out rather than guessed.
+#[test]
+fn usage_reports_can_be_switched_off() {
+    let mock = MockOpenAi::start(vec![], vec![]);
+    let ws = workspace("no-usage");
+    let config = config_for(&mock, 10, 0.65)
+        .replace("model = \"mock-model\"\n", "model = \"mock-model\"\nreport_usage = false\n");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    let (result, updates) = usage_of(&mut harness, &session);
+    assert!(mock.bodies()[0].get("stream_options").is_none());
+    assert_eq!(result["stopReason"], "end_turn");
+    assert!(result.get("usage").is_none(), "{result}");
+    assert!(updates[0]["used"].as_u64().unwrap() > 100, "{updates:?}");
 }

@@ -108,6 +108,21 @@ history as `session/update` notifications before responding. It also returns
 immediately — replay is a notification stream, not something that should hold the
 dispatch loop.
 
+# Usage
+
+Two reports, because clients read both:
+
+- `usage_update` (`used`, `size`) after each step of the driver: the endpoint's count,
+  or the compaction estimate when there is none. Subagents have a `NullSink`, so
+  their context never shows up as the session's.
+- `usage` in the `session/prompt` response: tokens of the whole turn. One `UsageMeter`
+  per turn is shared by the clients of all roles, so no call can be missed. Calls that
+  were cancelled or failed report nothing and are not counted.
+
+`usage` is not in the typed `PromptResponse`, and the SDK drops unknown fields even
+from an erased responder. `PromptWithUsage` therefore answers with plain JSON. The
+newer `token_usage` updates are unstable and only allowed if a client asks for them.
+
 # Tests
 
 `src/acp/mod.rs` unit tests cover `extract_text` (text, resource links, ignored

@@ -50,6 +50,8 @@ pub struct BackendConfig {
     pub max_tokens: Option<u32>,
     pub max_tokens_field: Option<String>,
     pub echo_reasoning: Option<bool>,
+    #[serde(default)]
+    pub report_usage: Option<bool>,
 }
 
 impl BackendConfig {
@@ -66,6 +68,7 @@ impl BackendConfig {
                 .clone()
                 .unwrap_or_else(|| fallback.max_tokens_field.clone()),
             echo_reasoning: self.echo_reasoning.unwrap_or(fallback.echo_reasoning),
+            report_usage: self.report_usage.unwrap_or(fallback.report_usage),
             // Timeouts, retries, and headers are endpoint plumbing: inherit.
             ..fallback.clone()
         }
@@ -180,6 +183,9 @@ pub struct LlmConfig {
     /// Whether to send `reasoning_content` back in history. Some endpoints
     /// reject an assistant message that carries it.
     pub echo_reasoning: bool,
+    /// Ask for token counts with every streamed answer (`stream_options`).
+    /// Turn it off for an endpoint that refuses the field.
+    pub report_usage: bool,
     /// Total request time, including body streaming. Prefer `read_timeout_secs`
     /// for slow local models.
     pub request_timeout_secs: u64,
@@ -206,6 +212,7 @@ impl Default for LlmConfig {
             max_tokens: None,
             max_tokens_field: "max_tokens".into(),
             echo_reasoning: true,
+            report_usage: true,
             request_timeout_secs: 3600,
             read_timeout_secs: 120,
             max_retries: 3,
