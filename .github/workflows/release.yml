@@ -1,0 +1,123 @@
+# Builds the release binary and attaches it to a GitHub release.
+#
+# The heavy lifting is delegated to scripts/package.sh, which builds the
+# release binary, stages the package (binary, install.sh, config.example.toml,
+# README, LICENSE), and verifies it by installing to a scratch prefix and
+# running the installed binary. This workflow only adds what CI needs:
+# bubblewrap for the sandbox tests, and the upload.
+#
+# Triggers:
+#   - push of a v* tag            -> tests, package, publish a GitHub release
+#   - push to main / PRs to main  -> tests and package only (no release)
+#
+# The release job tolerates re-runs. `gh release create` with assets is not
+# atomic: it creates a draft, uploads, then publishes. A run that dies in that
+# window leaves a draft behind, so a re-run uploads to the existing release
+# with --clobber and publishes it with --draft=false instead of failing.
+
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: build and test
+    runs-on: ubuntu-latest
+    # package.sh names the tarball after the host triple, so the binary is
+    # x86_64-unknown-linux-gnu on these runners. Adding a target means adding
+    # a runner of that architecture here, not cross-compilation flags.
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The sandbox tests run bwrap for real (no skip path), and the
+      # packaging verification runs the installed binary, so bubblewrap and
+      # working unprivileged user namespaces are hard requirements.
+      - name: install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: test
+        run: cargo test --locked
+
+      - name: package
+        run: scripts/package.sh
+
+      # A fixed name: artifacts are scoped to the workflow run anyway, and
+      # github.ref_name is "12/merge"-shaped on pull requests, which is not a
+      # valid artifact name.
+      - name: upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: acp-harness-package
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # No checkout in this job, so gh cannot resolve the repository from a
+      # git remote; GH_REPO points it at the repository of the run.
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: acp-harness-package
+          path: dist
+
+      - name: create release and upload assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="$(mktemp)"
+          {
+            echo "Binary release of acp-harness ${TAG}."
+            echo
+            echo '```sh'
+            echo 'tar -xzf acp-harness-*.tar.gz'
+            echo 'cd acp-harness-*/'
+            echo './install.sh              # installs to ~/.local'
+            echo './install.sh --prefix /opt/x'
+            echo '```'
+            echo
+            echo 'The .sha256 file next to the tarball is its checksum.'
+            echo
+            echo 'The package holds the binary, install.sh, config.example.toml,'
+            echo 'README, and LICENSE. It is verified before upload: extracted,'
+            echo 'installed to a scratch prefix, and run.'
+          } > "$NOTES"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release for $TAG already exists; refreshing its assets"
+            gh release upload "$TAG" dist/* --clobber
+            if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == "true" ]]; then
+              echo "publishing the draft left by an earlier run"
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" dist/* \
+              --title "acp-harness ${TAG}" \
+              --notes-file "$NOTES" \
+              --verify-tag
+          fi

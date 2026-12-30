@@ -80,6 +80,37 @@ endpoint; packaging should not depend on one.
 4. `scripts/package.sh`.
 5. Publish the `.tar.gz` together with its `.sha256`.
 
+# Releasing through GitHub Actions
+
+`.github/workflows/release.yml` does all of this on push. On `main` and on
+pull requests it runs the tests and packages the tarball (uploaded as a
+workflow artifact); on a `v*` tag it additionally publishes a GitHub release
+with the `.tar.gz` and its `.sha256` as assets. The workflow installs
+bubblewrap first, because the sandbox tests run bwrap for real and the
+packaging verification runs the installed binary.
+
+So the release checklist reduces to:
+
+1. Confirm the version in `Cargo.toml` is what you want to ship — the package
+   name comes from it, and the tag should match it (`v0.1.0` for version
+   `0.1.0`).
+2. Push a `v*` tag: `git tag v0.1.0 && git push origin v0.1.0`.
+3. The release appears with the tarball and its checksum as assets.
+
+The workflow reuses `scripts/package.sh` rather than duplicating its staging
+and verification steps, so a green run means the same thing it means locally:
+the tarball is installable, not merely present. The binary is built for the
+runner's host triple (`x86_64-unknown-linux-gnu`); there is no
+cross-compilation, so another architecture means another runner in the
+workflow's matrix, not a `--target` flag.
+
+The release job tolerates re-runs. `gh release create` with assets is not
+atomic: it creates a draft, uploads, then publishes. A run cancelled in that
+window leaves a draft behind, so a re-run uploads to the existing release
+with `--clobber` and publishes it with `--draft=false` instead of failing.
+The job has no checkout step, so `GH_REPO` points `gh` at the repository of
+the run; without it `gh` cannot resolve a repository from a git remote.
+
 # Related
 
 - [Build and test](/operations/build-and-test.md) — the verification that should precede packaging.

@@ -378,6 +378,11 @@ python3 scripts/acp_smoke.py   # full ACP round trip against a live endpoint
 scripts/package.sh             # release build + installable .tar.gz in dist/
 ```
 
+Releases are built by CI: pushing a `v*` tag runs the tests, packages the
+tarball, and publishes a GitHub release with it and its checksum
+(`git tag v0.1.0 && git push origin v0.1.0`). Pushes to `main` and PRs run the
+same tests and packaging without publishing.
+
 ## License
 
 [MIT](LICENSE)

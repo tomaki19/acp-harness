@@ -2,6 +2,14 @@
 
 ## 2026-12-30
 
+* **Create**: Added `.github/workflows/release.yml`: tests and packaging on
+  every push to `main` and PR, and a GitHub release with the verified tarball
+  and its checksum on a `v*` tag. It reuses `scripts/package.sh` rather than
+  duplicating its staging and verification. The release job recovers from a
+  cancelled first run (`gh release create` is not atomic: it drafts, uploads,
+  then publishes, so a re-run clobbers and publishes the orphaned draft) and
+  sets `GH_REPO` because the job has no checkout. Documented in
+  [packaging](/operations/packaging.md) and the README's development section.
 * **Update**: Context and token usage are reported to the client; see
   [acp](/modules/acp.md#usage).
 * **Update**: Answers sent as a list of parts lost their first words; fixed and
