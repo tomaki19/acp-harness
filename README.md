@@ -73,6 +73,33 @@ diagnose a client integration.
 advice of a virtual model. Counts come from the endpoint and are left out if it
 reports none; the context figure is then an estimate. Cost is not reported.
 
+**Modes.** The client can switch a session between three modes, also while a turn
+is running. The choice is kept when the session is loaded again.
+
+| mode | effect |
+| --- | --- |
+| Ask (default) | asks as `console.approval` says |
+| Accept edits | writes and edits files without asking, except paths with a part starting with a dot (`.git`, `.github`, `.env`); deletions, commands and MCP tools still ask |
+| Plan | only reads, and answers with a plan; every changing tool, command, MCP tool and `delegate` is refused, whatever `console.approval` says |
+
+**Slash commands.** Every skill is offered to the client as `/name`. A prompt that
+starts with it loads the skill before the model answers, and the rest of the line is
+passed on as arguments. `disable-model-invocation: true` in a skill's frontmatter
+leaves it to the user; `user-invocable: false` leaves it to the model.
+
+**MCP servers.** Servers the client passes in when it opens a session are connected
+over stdio or streamable HTTP, and their tools are offered to the model as
+`mcp__server__tool`. A server that cannot be reached is reported once and does not
+hold up the rest. Each server's tool descriptions are sent with every request, so
+many servers fill a small context quickly. Turn it off, or change the limits, with:
+
+```toml
+[mcp]
+enabled = true
+connect_timeout_secs = 30
+tool_timeout_secs = 600
+```
+
 `scripts/acp_smoke.py` is a minimal client that performs the full round trip
 (initialize, session/new, prompt, streamed updates, an answered permission
 request). It exits non-zero if the turn never completes, which makes it a
@@ -92,6 +119,7 @@ ACP client (editor, tool)
 src/acp      protocol adapter — sessions, streaming, approvals
 src/agent    the loop: model turn, tools, context upkeep, delegation
 src/tools    filesystem, console, browser
+src/mcp      the client's MCP servers
 src/policy   path containment and approval rules
 src/llm      OpenAI-protocol client (streaming, retries)
 src/config   defaults, TOML, environment
@@ -300,12 +328,18 @@ target.
 | policy | prompts for |
 | --- | --- |
 | `never` | nothing |
-| `on_write_or_execute` (default) | writes, edits, deletions, and commands |
+| `on_write_or_execute` (default) | writes, edits, deletions, commands, and MCP tools |
 | `always` | everything, including reads and fetches |
 
 The command allowlist is **empty by default**, and allowlisting is strict: any
 shell metacharacter, newline, quote, or backslash disqualifies a command line. A
 prefix match alone is not a safety boundary when the string is handed to `sh`.
+
+**MCP servers are outside the sandbox.** The client chooses them, and the harness
+starts them with your rights, in the workspace folder, without `HARNESS_API_KEY`.
+Unless `console.approval` is `never`, every call asks first and shows its
+arguments; "always" covers only the same tool with the same arguments. A server's
+own claim that a tool only reads is ignored.
 
 **Instructions are not permissions.** `AGENTS.md` and skills steer the model, and
 a cloned repository controls the ones it ships, so treat them like its code.
@@ -353,8 +387,12 @@ These are real and should not be papered over.
   unprivileged user namespaces.
 - **Text, but resource links are passed through.** `resource_link` prompt
   blocks reach the model as `[resource: name <uri>]` so it can read or fetch
-  them itself; image and audio blocks are reported as ignored. Client-supplied
-  MCP servers are not connected.
+  them itself; image and audio blocks are reported as ignored.
+- **MCP covers tools only.** A server's prompts and resources are not used, and
+  images in a result are left out. The older SSE transport is not supported. A
+  server that dies stays gone until the session is opened again. Servers are
+  stopped when the harness ends, but if the harness itself is killed with
+  `SIGKILL`, one that ignores its closed input keeps running.
 - **`research` is fan-out, not search.** It parallelises questions the model
   writes; it has no crawler, no ranking, and no deduplication across branches.
 - **Endpoint quirks are configured, not detected.** `temperature`,

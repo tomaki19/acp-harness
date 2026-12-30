@@ -6,7 +6,7 @@ resource: src/agent/
 tags: [agent, loop, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Files
@@ -130,6 +130,12 @@ turn; an edit made mid-turn applies from the next one.
 share the result. Only names and descriptions enter the prompt. `load` opens
 files through a `Workspace` rooted at the skill's own folder. The frontmatter
 reader handles top-level strings only; it is not a YAML parser.
+
+`disable-model-invocation: true` keeps a skill out of the prompt, `user-invocable:
+false` out of the client's commands. A prompt starting with `/name` of a command is
+handled by `load_invoked_skill`: it adds a `skill` call and its result to the
+conversation before the first model request, without approval, because the user named
+the skill. Any other text after a slash, such as a path, is an ordinary prompt.
 
 # The loop
 
@@ -281,7 +287,7 @@ stopped early is labelled incomplete.
 # session.rs
 
 `SessionStore` writes `SessionRecord` + `PersistedState` (messages, summary,
-notes, turns, advice calls, model, thinking level, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
+notes, turns, advice calls, model, thinking level, mode, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
 best-effort (a warning, not a failure), `load` returns the state plus cwd and
 message count, and `list` powers session discovery. Files are 0600
 and a folder it creates is 0700. Gated by

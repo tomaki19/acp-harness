@@ -30,6 +30,7 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
     "process",
+    "signal",
     "time",
     "io-util",
     "sync",
@@ -42,6 +43,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
+rmcp = { version = "3.17.1", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    # With the TLS library of the other HTTP client, not a second one in C.
+    "reqwest-tls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

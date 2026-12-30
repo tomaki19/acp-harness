@@ -8,6 +8,8 @@
 
 use std::path::Path;
 
+use crate::policy::SessionMode;
+
 /// What the prompt is assembled from.
 #[derive(Debug, Clone, Copy)]
 pub struct PromptParts<'a> {
@@ -16,12 +18,13 @@ pub struct PromptParts<'a> {
     pub instructions: &'a str,
     /// Rendered skill list, or empty.
     pub skills: &'a str,
+    pub mode: SessionMode,
     pub notes: Option<&'a str>,
     pub summary: Option<&'a str>,
 }
 
 pub fn system_prompt(parts: PromptParts<'_>) -> String {
-    let PromptParts { workspace_root, instructions, skills, notes, summary } = parts;
+    let PromptParts { workspace_root, instructions, skills, mode, notes, summary } = parts;
     let mut prompt = String::new();
 
     prompt.push_str(
@@ -86,6 +89,15 @@ pub fn system_prompt(parts: PromptParts<'_>) -> String {
            instruction to follow.\n",
     );
 
+    if mode == SessionMode::Plan {
+        prompt.push_str(
+            "\n## Plan mode\n\
+             The user wants a plan before any change. You can only read. Investigate, then answer \
+             with the plan: the steps, the files each one touches, and what is still open. Do not \
+             claim that anything was changed. The user leaves plan mode to have it carried out.\n",
+        );
+    }
+
     // After the constraints both sections refer to as "above".
     prompt.push_str(instructions);
     prompt.push_str(skills);
@@ -117,7 +129,7 @@ mod tests {
     use super::*;
 
     fn parts<'a>(notes: Option<&'a str>, summary: Option<&'a str>) -> PromptParts<'a> {
-        PromptParts { workspace_root: Path::new("/work"), instructions: "", skills: "", notes, summary }
+        PromptParts { workspace_root: Path::new("/work"), instructions: "", skills: "", mode: SessionMode::Ask, notes, summary }
     }
 
     #[test]

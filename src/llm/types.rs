@@ -70,6 +70,18 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
+impl ToolCall {
+    /// A call the harness makes on the model's behalf.
+    pub fn made_here(name: &str, arguments: &serde_json::Value) -> Self {
+        Self {
+            // Nine letters and digits: some endpoints accept no other form of id.
+            id: uuid::Uuid::new_v4().simple().to_string()[..9].to_string(),
+            kind: "function".into(),
+            function: FunctionCall { name: name.into(), arguments: arguments.to_string() },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct FunctionCall {
     pub name: String,
@@ -86,16 +98,20 @@ pub struct ToolDefinition {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FunctionDefinition {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub parameters: Value,
 }
 
 impl ToolDefinition {
-    pub fn new(name: &'static str, description: &'static str, parameters: Value) -> Self {
+    pub fn new(name: &str, description: &str, parameters: Value) -> Self {
         Self {
             kind: "function",
-            function: FunctionDefinition { name, description, parameters },
+            function: FunctionDefinition {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
         }
     }
 }

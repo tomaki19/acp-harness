@@ -295,6 +295,8 @@ impl Agent {
         state.turns += 1;
         state.model = model.map(str::to_string);
         state.reasoning_effort = reasoning_effort.map(str::to_string);
+        state.mode = Some(registry.mode().id().to_string());
+        self.load_invoked_skill(state, registry, prompt, sink).await;
         let meter = UsageMeter::default();
         let mut roles = self.roles(model);
         roles.reasoning_effort = reasoning_effort.map(str::to_string);
@@ -313,6 +315,42 @@ impl Agent {
             }
         }
         result
+    }
+
+    /// Loads the skill of a prompt such as `/review src`, as if the model had
+    /// asked for it. The user named it, so that is not left to the model, and
+    /// needs no approval.
+    async fn load_invoked_skill(
+        &self,
+        state: &mut ConversationState,
+        registry: &ToolRegistry,
+        prompt: &str,
+        sink: &dyn EventSink,
+    ) {
+        let Some((name, arguments)) = registry.skills().invoked(prompt) else { return };
+        let args = serde_json::json!({ "name": name });
+        let call = crate::llm::ToolCall::made_here("skill", &args);
+        let view = describe_call(&call);
+        sink.tool_started(&view);
+        let outcome = registry
+            .skills()
+            .load(&args)
+            .await
+            .clamp(self.config.limits.max_tool_output_bytes, crate::tools::Tail::Light);
+        sink.tool_finished(&view, &outcome);
+        let body = if outcome.is_error {
+            format!("[error] {}", outcome.output)
+        } else {
+            format!(
+                "{}\n\n[harness: the user started this skill with /{name}. Follow it now. \
+                 Arguments: {}]",
+                outcome.output,
+                if arguments.is_empty() { "none" } else { arguments }
+            )
+        };
+        let id = call.id.clone();
+        state.push(Message { role: "assistant".into(), tool_calls: Some(vec![call]), ..Default::default() });
+        state.push(Message::tool_result(id, body));
     }
 
     /// The loop itself. Shared by top-level turns and subagents so both behave
@@ -728,6 +766,9 @@ impl Agent {
                 sink.notes_updated(content);
                 ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
             }
+            "delegate" if registry.refused_by_mode("delegate").is_some() => {
+                ToolOutcome::err("delegate is not available in plan mode, which only reads.")
+            }
             "delegate" => self.delegate_to_peer(&args, registry, approver.clone(), cancel).await,
             "research" => {
                 self.fan_out(&args, registry, approver.clone(), cancel, roles, &state.instruction_dirs)
@@ -1077,6 +1118,7 @@ fn system_message(
         workspace_root: registry.workspace().primary(),
         instructions: &instructions.render(registry.workspace()),
         skills: &registry.skills().render(),
+        mode: registry.mode(),
         notes: state.notes.as_deref(),
         summary: state.summary.as_deref(),
     }))
@@ -1201,6 +1243,9 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
             raw_input.get("name").and_then(Value::as_str).unwrap_or_default()
         ),
         "task" => "Delegate subtask".to_string(),
+        other if other.starts_with(crate::mcp::PREFIX) => {
+            other[crate::mcp::PREFIX.len()..].replacen("__", ": ", 1)
+        }
         other => other.to_string(),
     };
 

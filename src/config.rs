@@ -29,6 +29,7 @@ pub struct Config {
     pub workspace: WorkspaceConfig,
     pub instructions: InstructionsConfig,
     pub skills: SkillsConfig,
+    pub mcp: McpConfig,
 }
 
 /// One additional backend models are detected from.
@@ -479,6 +480,24 @@ impl Default for SkillsConfig {
             user_dirs: vec!["~/.agents/skills".into()],
             max_catalog_bytes: 8 * 1024,
         }
+    }
+}
+
+/// MCP servers the client passes in when it opens a session.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// `false` ignores them. Their tools cost context on every request.
+    pub enabled: bool,
+    /// Longest wait for one server to start and list its tools.
+    pub connect_timeout_secs: u64,
+    /// Longest wait for one tool call.
+    pub tool_timeout_secs: u64,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { enabled: true, connect_timeout_secs: 30, tool_timeout_secs: 600 }
     }
 }
 

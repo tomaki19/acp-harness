@@ -6,7 +6,7 @@ resource: src/policy.rs
 tags: [policy, safety, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Purpose
@@ -94,6 +94,22 @@ Note the default does **not** gate reads and fetches. That is a deliberate
 usability choice, and the reason the browser's SSRF guard and the workspace roots
 matter: an injected instruction can read within the workspace and fetch outward
 without a prompt unless the policy is `always`.
+
+# Session modes
+
+`SessionMode` is what the user picked in the client; `ModeCell` shares it with a
+running turn.
+
+| Mode | Effect in `ToolRegistry` |
+|---|---|
+| `Ask` (`default`) | `console.approval` decides |
+| `AcceptEdits` | `gate` skips the prompt for `write_file` and `edit_file` |
+| `Plan` | `refused_by_mode` refuses everything not on its list of reading tools, and leaves it out of the definitions |
+
+- `AcceptEdits` still asks for a path with a part starting with a dot. Such files
+  configure programs outside the sandbox: `.git/hooks` runs at the next commit.
+- `Plan` holds even under `approval = "never"`. It is a list of what is allowed, so a
+  new tool is refused until someone thought about it.
 
 # Command allowlist
 

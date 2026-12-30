@@ -36,6 +36,8 @@ pub struct ConversationState {
     /// resumed session continues with them.
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// The session mode of the last turn, by its id.
+    pub mode: Option<String>,
 }
 
 impl ConversationState {

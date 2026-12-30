@@ -32,6 +32,10 @@ const MAX_LISTED_FILES: usize = 100;
 pub struct Skill {
     pub name: String,
     pub description: String,
+    /// Offered to the model. `disable-model-invocation` leaves it to the user.
+    for_model: bool,
+    /// Offered to the user as a command, unless `user-invocable` is false.
+    for_user: bool,
     /// Canonical folder.
     dir: PathBuf,
 }
@@ -102,13 +106,27 @@ impl SkillCatalog {
         self.skills.is_empty()
     }
 
+    /// What the user can call as `/name`.
+    pub fn commands(&self) -> impl Iterator<Item = &Skill> {
+        self.skills.iter().filter(|skill| skill.for_user)
+    }
+
+    /// Splits a prompt that starts with `/name` of a skill into the name and
+    /// the rest. Any other prompt, such as one starting with a path, is `None`.
+    pub fn invoked<'a>(&self, prompt: &'a str) -> Option<(&str, &'a str)> {
+        let command = prompt.trim_start().strip_prefix('/')?;
+        let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        let skill = self.commands().find(|skill| skill.name == name)?;
+        Some((&skill.name, rest.trim()))
+    }
+
     fn find(&self, name: &str) -> Option<&Skill> {
         self.skills.iter().find(|skill| skill.name == name)
     }
 
     /// The system prompt section, or an empty string when there are no skills.
     pub fn render(&self) -> String {
-        if self.skills.is_empty() {
+        if !self.skills.iter().any(|skill| skill.for_model) {
             return String::new();
         }
         let mut out = String::from(
@@ -120,7 +138,7 @@ impl SkillCatalog {
         );
         let mut used = 0;
         let mut unlisted: Vec<&str> = Vec::new();
-        for skill in &self.skills {
+        for skill in self.skills.iter().filter(|skill| skill.for_model) {
             let line = format!("- {}: {}\n", skill.name, skill.description);
             if used + line.len() > self.max_catalog_bytes {
                 unlisted.push(&skill.name);
@@ -145,7 +163,12 @@ impl SkillCatalog {
             return ToolOutcome::err("missing required argument: name");
         };
         let Some(skill) = self.find(name) else {
-            let known: Vec<&str> = self.skills.iter().map(|skill| skill.name.as_str()).collect();
+            let known: Vec<&str> = self
+                .skills
+                .iter()
+                .filter(|skill| skill.for_model)
+                .map(|skill| skill.name.as_str())
+                .collect();
             return ToolOutcome::err(format!("unknown skill {name:?}; available: {known:?}"));
         };
         // The folder was canonical when it was found. If it no longer resolves
@@ -227,10 +250,13 @@ fn read_skill(dir: &Path) -> Result<Skill, &'static str> {
         .map_err(|_| "SKILL.md is not readable")?;
     let fields = frontmatter(&String::from_utf8_lossy(&head)).ok_or("no frontmatter")?;
 
-    if fields.get("disable-model-invocation").is_some_and(|value| {
-        ["true", "yes", "on"].iter().any(|yes| value.eq_ignore_ascii_case(yes))
-    }) {
-        return Err("disable-model-invocation is set");
+    let is = |key: &str, words: [&str; 3]| {
+        fields.get(key).is_some_and(|value| words.iter().any(|word| value.eq_ignore_ascii_case(word)))
+    };
+    let for_model = !is("disable-model-invocation", ["true", "yes", "on"]);
+    let for_user = !is("user-invocable", ["false", "no", "off"]);
+    if !for_model && !for_user {
+        return Err("neither the model nor the user may use it");
     }
     let name = match fields.get("name").filter(|name| !name.is_empty()) {
         Some(name) => name.clone(),
@@ -250,7 +276,7 @@ fn read_skill(dir: &Path) -> Result<Skill, &'static str> {
         description.truncate(floor_boundary(&description, MAX_DESCRIPTION_BYTES));
         description.push('…');
     }
-    Ok(Skill { name, description, dir: dir.to_path_buf() })
+    Ok(Skill { name, description, for_model, for_user, dir: dir.to_path_buf() })
 }
 
 /// Reads the top-level scalars of a YAML frontmatter block.
@@ -435,11 +461,32 @@ mod tests {
         write_skill(&setup.project("c"), &skill_text("bad name", "x"));
         write_skill(
             &setup.project("d"),
-            "---\nname: d\ndescription: x\ndisable-model-invocation: True\n---\n",
+            "---\nname: d\ndescription: x\ndisable-model-invocation: True\nuser-invocable: false\n---\n",
         );
         setup.config.user_dirs = vec!["relative/dir".into()];
         assert!(setup.catalog().is_empty());
         assert_eq!(setup.catalog().render(), "");
+    }
+
+    #[test]
+    fn a_prompt_invokes_only_a_skill_meant_for_the_user() {
+        let setup = setup();
+        let skill = |name: &str, extra: &str| {
+            let text = format!("---\nname: {name}\ndescription: x\n{extra}---\n");
+            write_skill(&setup.project(name), &text);
+        };
+        skill("both", "");
+        skill("mine", "disable-model-invocation: true\n");
+        skill("models", "user-invocable: false\n");
+        let catalog = setup.catalog();
+        assert_eq!(catalog.invoked("/both  a b\nc "), Some(("both", "a b\nc")));
+        assert_eq!(catalog.invoked("/mine"), Some(("mine", "")));
+        for other in ["/models", "/bothx", "/etc/hosts is wrong", "both", "see /both", "/"] {
+            assert_eq!(catalog.invoked(other), None, "{other}");
+        }
+        let prompt = catalog.render();
+        assert!(prompt.contains("- both:") && prompt.contains("- models:"), "{prompt}");
+        assert!(!prompt.contains("mine"), "{prompt}");
     }
 
     #[test]

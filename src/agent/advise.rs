@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::context::ConversationState;
 use super::roles::AdvisorRole;
 use super::{EventSink, describe_call};
-use crate::llm::{ChatRequest, FunctionCall, Message, TokenLimit, ToolCall, ToolDefinition};
+use crate::llm::{ChatRequest, Message, TokenLimit, ToolCall, ToolDefinition};
 use crate::tools::{ToolOutcome, ceil_boundary, floor_boundary};
 
 pub const CONSULT: &str = "consult";
@@ -135,16 +135,8 @@ pub async fn fetch(
     cancel: &CancellationToken,
 ) {
     let question = format!("The harness asks on the agent's behalf, because {reason}. What should the agent do next?");
-    // Nine letters and digits: some endpoints accept no other form of id.
-    let id = uuid::Uuid::new_v4().simple().to_string()[..9].to_string();
-    let call = ToolCall {
-        id: id.clone(),
-        kind: "function".into(),
-        function: FunctionCall {
-            name: CONSULT.into(),
-            arguments: json!({ "question": question }).to_string(),
-        },
-    };
+    let call = ToolCall::made_here(CONSULT, &json!({ "question": question }));
+    let id = call.id.clone();
     let mut view = describe_call(&call);
     view.title = title(role, reason);
     sink.tool_started(&view);
@@ -288,7 +280,7 @@ mod tests {
         ToolCall {
             id: "c".into(),
             kind: "function".into(),
-            function: FunctionCall { name: "run_command".into(), arguments: arguments.into() },
+            function: crate::llm::FunctionCall { name: "run_command".into(), arguments: arguments.into() },
         }
     }
 

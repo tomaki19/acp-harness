@@ -435,6 +435,13 @@ user_dirs = ["~/.agents/skills"]
 # Size limit for the names and descriptions listed in the prompt.
 max_catalog_bytes = 8192
 
+[mcp]
+# Use the MCP servers the client passes in. Their tools always ask for approval,
+# and their descriptions cost context on every request.
+enabled = true
+connect_timeout_secs = 30
+tool_timeout_secs = 600
+
 # Optional: more endpoints, whose models are added to the list.
 # [[backends]]
 # name = "remote"

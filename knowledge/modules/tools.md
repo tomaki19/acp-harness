@@ -6,7 +6,7 @@ resource: src/tools/
 tags: [tools, module, safety]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Files
@@ -30,6 +30,7 @@ generated:
 | `remove_path` | unlink or recursive delete | yes |
 | `run_command` | shell inside the sandbox | yes |
 | `fetch_url` | HTTP GET reduced to text | only under `always` |
+| `mcp__server__tool` | a tool of a client's [MCP server](/modules/mcp.md) | yes, as `Execute`; "always" covers the same arguments only |
 | `skill` | read a skill or its bundled files, paged; offered only when a skill exists | only under `always` |
 | `update_notes` | handled by the agent, not the registry | no |
 | `task` | subagent, handled by the agent | no |
@@ -54,17 +55,22 @@ decides; see [policy](/modules/policy.md#approval-policy). The `detail` JSON is
 shown to the user, so it must name the *real* target — which is why a resolved
 path is what gets checked, and why `verify_unchanged` runs after the wait.
 
+The session's mode comes first: plan mode refuses a tool before the gate, and
+accept-edits skips the prompt for edits. See
+[session modes](/modules/policy.md#session-modes).
+
 # `ToolOutcome::clamp`
 
 Every result is clamped to `limits.max_tool_output_bytes` (32 KiB default).
 
-**It keeps head and tail, and the share depends on the tool** (`Tail::Heavy` or
-`Tail::Light`):
+**It keeps head and tail, and the share depends on the tool** (`Tail::Heavy`,
+`Tail::Light`, or `Tail::Unpaged`):
 
 | Tool | Strategy | Why |
 |---|---|---|
 | `run_command` | tail-heavy, two thirds | A build failure is the last line; head-only truncation turns a fixable failure into a mystery |
 | everything else | head-first, a quarter tail | A page or file's content is at the top; a footer is not worth the budget. These end with a note on how to page |
+| `mcp__…` | as above, without the note | There is no offset to continue from |
 
 Boundaries are adjusted to UTF-8 character boundaries, and the gap is marked with
 `… [N bytes omitted] …`.

@@ -5,7 +5,7 @@ description: Branch, commit, test status, and what remains open, as of the last 
 tags: [status, handover]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Where the work stands
@@ -13,9 +13,10 @@ generated:
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest feature | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
-| Before that | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 169 unit and main + 41 integration, 0 failing |
+| Latest feature | MCP servers from the client, session modes, slash commands |
+| Before that | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
+| Earlier | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
+| Tests | 172 unit and main + 47 integration, 0 failing |
 | Clippy | two known warnings (8-arg `execute_call`, complex `Pin` type) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
@@ -78,7 +79,7 @@ Both profiles are registered in Paseo (`~/.paseo/config.json` under
 the binary with its own `--config`. `paseo provider diagnostic acp-harness`
 reports Ready. A launch through Paseo exposed that Paseo pins a model by
 sending `session/set_model`, which the vendored ACP SDK predates; the harness
-now acknowledges that and `session/set_mode` instead of failing the launch
+now acknowledges that instead of failing the launch
 (commit `66a3b50`). The model id chosen in the Paseo UI is recorded but not
 obeyed — the harness's model comes from its config file.
 
@@ -100,7 +101,7 @@ duplicate branch answers. The honest limits that remain:
   and the reason the SSRF guard and workspace roots carry weight.
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is 26 scenarios**, not exhaustive: no two concurrent
+- **Integration coverage is 47 scenarios**, not exhaustive: no two concurrent
   sessions yet, and no image or audio prompt path. Extending
   `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 

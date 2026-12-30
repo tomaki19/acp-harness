@@ -338,7 +338,8 @@ fn json_completion(text: &str) -> Vec<u8> {
 /// Drives the compiled harness binary as an ACP client would.
 pub struct Harness {
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once closed.
+    stdin: Option<ChildStdin>,
     events: Receiver<serde_json::Value>,
     next_id: u64,
     pub permissions_answered: usize,
@@ -369,6 +370,8 @@ impl Harness {
         let mut child = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
             .env("HARNESS_CONFIG", &config_path)
             .env("HARNESS_LOG", "warn")
+            // Must not reach the programs the harness starts.
+            .env("HARNESS_API_KEY", "harness-test-key")
             // Never the sessions of whoever runs the tests.
             .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .stdin(Stdio::piped())
@@ -395,7 +398,7 @@ impl Harness {
 
         Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             events: receiver,
             next_id: 0,
             permissions_answered: 0,
@@ -410,8 +413,9 @@ impl Harness {
     fn send_raw(&mut self, value: serde_json::Value) {
         let mut line = value.to_string().into_bytes();
         line.push(b'\n');
-        self.stdin.write_all(&line).expect("write to harness");
-        self.stdin.flush().expect("flush");
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin.write_all(&line).expect("write to harness");
+        stdin.flush().expect("flush");
     }
 
     pub fn request(&mut self, method: &str, params: serde_json::Value) -> u64 {
@@ -421,6 +425,21 @@ impl Harness {
             "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         }));
         id
+    }
+
+    /// Ends the harness as a client does: by closing its input, or by SIGTERM.
+    pub fn end(&mut self, by_signal: bool) {
+        if by_signal {
+            // SAFETY: plain system call on a child not yet waited for.
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        } else {
+            self.stdin = None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.child.try_wait().expect("wait for harness").is_none() {
+            assert!(Instant::now() < deadline, "the harness did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn notify(&mut self, method: &str, params: serde_json::Value) {
@@ -487,6 +506,20 @@ impl Harness {
 
     /// initialize, then session/new in `workspace`.
     pub fn start_session(&mut self, workspace: &Path) -> String {
+        let response = self.open_session(workspace, serde_json::json!([]));
+        response
+            .pointer("/result/sessionId")
+            .and_then(serde_json::Value::as_str)
+            .expect("sessionId in session/new response")
+            .to_string()
+    }
+
+    /// As [`Harness::start_session`] with MCP servers. Returns the response.
+    pub fn open_session(
+        &mut self,
+        workspace: &Path,
+        mcp_servers: serde_json::Value,
+    ) -> serde_json::Value {
         let id = self.request(
             "initialize",
             serde_json::json!({
@@ -503,14 +536,9 @@ impl Harness {
 
         let id = self.request(
             "session/new",
-            serde_json::json!({ "cwd": workspace, "mcpServers": [] }),
+            serde_json::json!({ "cwd": workspace, "mcpServers": mcp_servers }),
         );
-        let response = self.wait_response(id, Duration::from_secs(30));
-        response
-            .pointer("/result/sessionId")
-            .and_then(serde_json::Value::as_str)
-            .expect("sessionId in session/new response")
-            .to_string()
+        self.wait_response(id, Duration::from_secs(30))
     }
 
     /// Sends a prompt and waits for the turn to end.

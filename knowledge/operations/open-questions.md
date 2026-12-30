@@ -5,7 +5,7 @@ description: Unresolved decisions and weak spots that a future contributor shoul
 tags: [open-questions, roadmap]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Security
@@ -66,9 +66,14 @@ machine.
 
 # Protocol
 
-**Client-supplied MCP servers are ignored.** `NewSessionRequest` may carry MCP
-server definitions; the harness does not connect them. A model that expects an MCP
-tool will not find it.
+**MCP servers are used for tools only, and not reconnected.** Prompts and resources
+are ignored, a changed tool list is not picked up, and a server that dies stays gone
+until the session is reopened. All tool descriptions are sent with every request; with
+many servers, a search tool that loads them on demand would save context.
+
+**A SIGKILL of the harness can leave an MCP server running**, if that server ignores
+its closed input. `PR_SET_PDEATHSIG` would fix it, but it fires when the starting
+*thread* ends, which is unsafe on a thread pool.
 
 **Images and audio are refused.** ACP defines prompt capabilities for both; the
 harness advertises text (plus resource links) and reports anything else as

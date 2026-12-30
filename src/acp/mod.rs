@@ -10,34 +10,41 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use agent_client_protocol::JsonRpcRequest;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Diff,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId,
+    AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Diff,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, McpServer, MessageId,
     NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigOptionValue, SessionId,
+    SessionConfigSelectOptions, SessionConfigOptionValue, SessionId, SessionModeState,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallContent, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus, UsageUpdate,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCallContent, ToolCallId,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, ToolCallStatus, UnstructuredCommandInput,
+    UsageUpdate,
 };
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::{Agent, Client, Result as AcpResult, Stdio};
 use async_trait::async_trait;
+use futures_util::FutureExt as _;
+use futures_util::future::{BoxFuture, Shared};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::context::ConversationState;
 use crate::agent::models::ModelCatalog;
+use crate::agent::skills::SkillCatalog;
 use crate::agent::{Agent as HarnessAgent, EventSink, StopReason as HarnessStop, ToolCallView, ToolCategory};
 use crate::config::Config;
-use crate::policy::Workspace;
+use crate::mcp::McpTools;
+use crate::policy::{ModeCell, SessionMode, Workspace};
 use crate::llm::Usage;
 use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
 
@@ -62,6 +69,97 @@ struct Session {
     /// Held apart from the conversation state so a level change never waits on
     /// a running turn, which holds the state lock for its whole duration.
     reasoning_effort: Arc<StdMutex<Option<String>>>,
+    mode: ModeCell,
+    /// Resolves once every MCP server answered or failed. Started with the
+    /// session, so the first prompt rarely waits.
+    mcp: Shared<BoxFuture<'static, Arc<McpTools>>>,
+    /// Whether the user was told which MCP servers are missing.
+    mcp_reported: AtomicBool,
+}
+
+impl Session {
+    fn new(
+        server: &Server,
+        id: SessionId,
+        workspace: Workspace,
+        state: ConversationState,
+        model: String,
+        mcp_servers: Vec<McpServer>,
+    ) -> Self {
+        let mode = state.mode.as_deref().and_then(SessionMode::from_id).unwrap_or_default();
+        Self {
+            id,
+            mcp: connect_mcp(server, mcp_servers, &workspace),
+            mcp_reported: AtomicBool::new(false),
+            workspace,
+            turn: Arc::new(Mutex::new(())),
+            cancel: StdMutex::new(CancellationToken::new()),
+            always_allowed: Arc::new(StdMutex::new(HashSet::new())),
+            selected_model: Arc::new(StdMutex::new(model)),
+            reasoning_effort: Arc::new(StdMutex::new(state.reasoning_effort.clone())),
+            mode: ModeCell::new(mode),
+            state: Mutex::new(state),
+        }
+    }
+}
+
+/// Starts connecting to the client's MCP servers in the background.
+fn connect_mcp(
+    server: &Server,
+    servers: Vec<McpServer>,
+    workspace: &Workspace,
+) -> Shared<BoxFuture<'static, Arc<McpTools>>> {
+    let config = server.config.mcp.clone();
+    if servers.is_empty() || !config.enabled {
+        return futures_util::future::ready(Arc::default()).boxed().shared();
+    }
+    let cwd = workspace.primary().to_path_buf();
+    let connecting =
+        tokio::spawn(async move { Arc::new(McpTools::connect(servers, &cwd, &config).await) });
+    connecting
+        .map(|connected| {
+            connected.unwrap_or_else(|error| {
+                tracing::error!(%error, "connecting to MCP servers failed");
+                Arc::default()
+            })
+        })
+        .boxed()
+        .shared()
+}
+
+/// The modes offered to the client.
+fn mode_state(current: SessionMode) -> SessionModeState {
+    let modes = SessionMode::ALL.into_iter().map(|mode| {
+        let (name, description) = match mode {
+            SessionMode::Ask => ("Ask", "Asks as configured, by default before each change or command"),
+            SessionMode::AcceptEdits => {
+                ("Accept edits", "Writes files without asking, except hidden ones; asks for the rest")
+            }
+            SessionMode::Plan => ("Plan", "Only reads, and answers with a plan"),
+        };
+        agent_client_protocol::v1::schema::SessionMode::new(mode.id(), name)
+            .description(description.to_string())
+    });
+    SessionModeState::new(current.id(), modes.collect::<Vec<_>>())
+}
+
+/// Tells the client which skills the user can start with `/name`. Sent even
+/// when there are none, so that a client need not wait to find out.
+fn announce_commands(connection: &ConnectionTo<Client>, server: &Server, session: &Session) {
+    let commands = SkillCatalog::discover(&session.workspace, &server.config.skills)
+        .commands()
+        .map(|skill| {
+            AvailableCommand::new(skill.name.clone(), skill.description.clone()).input(
+                AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("arguments")),
+            )
+        })
+        .collect::<Vec<_>>();
+    let update = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands));
+    if let Err(error) =
+        connection.send_notification(SessionNotification::new(session.id.clone(), update))
+    {
+        tracing::warn!(%error, "failed to announce commands");
+    }
 }
 
 /// Cross-session server state.
@@ -153,6 +251,7 @@ impl EventSink for AcpSink {
             ToolCallId::new(call.id.clone()),
             call.title.clone(),
         )
+        .name(call.name.clone())
         .kind(to_tool_kind(call.category))
         .status(ToolCallStatus::InProgress)
         .raw_input(call.raw_input.clone());
@@ -307,8 +406,30 @@ impl Approver for AcpApprover {
     }
 }
 
-/// Runs the ACP agent over stdio until the client disconnects.
+/// Runs the ACP agent over stdio until the client disconnects or a signal ends
+/// it. Either way the MCP servers it started end too.
 pub async fn serve(config: Config) -> AcpResult<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let failed = |error: std::io::Error| {
+        agent_client_protocol::Error::internal_error().data(error.to_string())
+    };
+    let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
+    let code = tokio::select! {
+        result = serve_client(config) => {
+            crate::mcp::stop_all();
+            return result;
+        }
+        _ = terminate.recv() => 128 + libc::SIGTERM,
+        _ = interrupt.recv() => 128 + libc::SIGINT,
+    };
+    crate::mcp::stop_all();
+    // At once, as without a handler: returning would wait for the thread that
+    // still reads from the client.
+    std::process::exit(code)
+}
+
+async fn serve_client(config: Config) -> AcpResult<()> {
     let config = Arc::new(config);
     // Detection probes every configured backend once; an unreachable one is
     // skipped with a warning, never fatal.
@@ -324,6 +445,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
     let prompt_server = server.clone();
     let config_server = server.clone();
     let cancel_server = server.clone();
+    let mode_server = server.clone();
     let load_server = server.clone();
 
     Agent
@@ -344,6 +466,9 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                         .agent_capabilities(
                             AgentCapabilities::new()
                                 .prompt_capabilities(PromptCapabilities::new())
+                                .mcp_capabilities(
+                                    McpCapabilities::new().http(init_server.config.mcp.enabled),
+                                )
                                 // A stored session can be resumed in a later
                                 // process, which is what makes this a continual
                                 // harness rather than a single-run one.
@@ -362,7 +487,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
         .on_receive_request(
             async move |request: NewSessionRequest,
                         responder: Responder<NewSessionResponse>,
-                        _connection: ConnectionTo<Client>| {
+                        connection: ConnectionTo<Client>| {
                 match create_session(&new_server, &request) {
                     Ok(session) => {
                         let id = session.id.clone();
@@ -376,7 +501,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                             &selected,
                             None,
                         );
-                        if let Err(error) = new_server.insert(session) {
+                        if let Err(error) = new_server.insert(session.clone()) {
                             return responder.respond_with_internal_error(error);
                         }
                         tracing::info!(
@@ -385,7 +510,13 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                             models = new_server.agent.catalog().entries.len(),
                             "session created"
                         );
-                        responder.respond(NewSessionResponse::new(id).config_options(options))
+                        responder.respond(
+                            NewSessionResponse::new(id)
+                                .config_options(options)
+                                .modes(mode_state(session.mode.get())),
+                        )?;
+                        announce_commands(&connection, &new_server, &session);
+                        Ok(())
                     }
                     Err(error) => responder.respond_with_internal_error(error),
                 }
@@ -494,6 +625,29 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            async move |request: SetSessionModeRequest,
+                        responder: Responder<SetSessionModeResponse>,
+                        _connection: ConnectionTo<Client>| {
+                let Some(session) = mode_server.session(&request.session_id) else {
+                    return responder.respond_with_internal_error(format!(
+                        "unknown session {}",
+                        request.session_id.0
+                    ));
+                };
+                // Not ignored: the user would believe in a mode that is not set.
+                let Some(mode) = SessionMode::from_id(&request.mode_id.0) else {
+                    return responder.respond_with_error(
+                        agent_client_protocol::Error::invalid_params()
+                            .data(format!("unknown mode {}", request.mode_id.0)),
+                    );
+                };
+                session.mode.set(mode);
+                tracing::info!(session = %session.id.0, mode = mode.id(), "mode selected");
+                responder.respond(SetSessionModeResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .on_receive_notification(
             async move |notification: CancelNotification, _connection: ConnectionTo<Client>| {
                 if let Some(session) = cancel_server.session(&notification.session_id) {
@@ -506,18 +660,17 @@ pub async fn serve(config: Config) -> AcpResult<()> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        // Legacy model/mode setters from clients predating
+        // The legacy model setter from clients predating
         // `session/set_config_option` (the SDK's typed request handles that
         // one above). `session/set_model` would otherwise abort a launch that
         // would otherwise work: Paseo calls it whenever a model is pinned in
-        // the UI. The requests are acknowledged and recorded, not obeyed.
+        // the UI. The request is acknowledged and recorded, not obeyed.
         // Everything else unknown still gets Method-not-found.
         .on_receive_request(
             async move |request: agent_client_protocol::UntypedMessage,
                         responder: Responder<serde_json::Value>,
                         _connection: ConnectionTo<Client>| {
-                const TOLERATED: [&str; 2] = ["session/set_model", "session/set_mode"];
-                if !TOLERATED.contains(&request.method.as_str()) {
+                if request.method != "session/set_model" {
                     return responder.respond_with_error(
                         agent_client_protocol::Error::method_not_found(),
                     );
@@ -525,7 +678,7 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                 tracing::info!(
                     method = %request.method,
                     params = %request.params,
-                    "client set a model or mode; the harness uses its configured one"
+                    "client set a model the old way; the harness keeps its own"
                 );
                 responder.respond(serde_json::Value::Null)
             },
@@ -550,18 +703,14 @@ fn create_session(server: &Server, request: &NewSessionRequest) -> Result<Arc<Se
     let workspace = Workspace::new(&request.cwd, &server.config.workspace.extra_roots)
         .map_err(|e| e.to_string())?;
     let id = SessionId::new(uuid::Uuid::new_v4().to_string());
-    Ok(Arc::new(Session {
+    Ok(Arc::new(Session::new(
+        server,
         id,
         workspace,
-        turn: Arc::new(Mutex::new(())),
-        state: Mutex::new(ConversationState::new()),
-        cancel: StdMutex::new(CancellationToken::new()),
-        always_allowed: Arc::new(StdMutex::new(HashSet::new())),
-        selected_model: Arc::new(StdMutex::new(
-            server.agent.catalog().default_value_id.clone(),
-        )),
-        reasoning_effort: Arc::new(StdMutex::new(None)),
-    }))
+        ConversationState::new(),
+        server.agent.catalog().default_value_id.clone(),
+        request.mcp_servers.clone(),
+    )))
 }
 
 /// Builds the `model` select option advertised to the client.
@@ -746,6 +895,16 @@ fn handle_prompt(
     let server = server.clone();
 
     connection.spawn(async move {
+        let mcp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Arc::default(),
+            mcp = session.mcp.clone() => mcp,
+        };
+        if !mcp.problems().is_empty() && !session.mcp_reported.swap(true, Ordering::Relaxed) {
+            sink.reasoning(&format!("[{}]\n", mcp.problems().join("]\n[")));
+            sink.new_message();
+        }
+        let registry = registry.for_session(mcp, session.mode.clone());
         let result = server
             .agent
             .run_turn(
@@ -877,21 +1036,25 @@ fn handle_load_session(
         let effort = state.reasoning_effort.clone();
         let options = config_options(&server.agent, catalog, &selected, effort.as_deref());
 
-        let session = Arc::new(Session {
-            id: session_id,
+        let session = Arc::new(Session::new(
+            &server,
+            session_id,
             workspace,
-            turn: Arc::new(Mutex::new(())),
-            state: Mutex::new(state),
-            cancel: StdMutex::new(CancellationToken::new()),
-            always_allowed: Arc::new(StdMutex::new(HashSet::new())),
-            selected_model: Arc::new(StdMutex::new(selected)),
-            reasoning_effort: Arc::new(StdMutex::new(effort)),
-        });
-        if let Err(error) = server.insert(session) {
+            state,
+            selected,
+            request.mcp_servers.clone(),
+        ));
+        if let Err(error) = server.insert(session.clone()) {
             responder.respond_with_internal_error(error)?;
             return Ok(());
         }
-        responder.respond(LoadSessionResponse::new().config_options(options))
+        responder.respond(
+            LoadSessionResponse::new()
+                .config_options(options)
+                .modes(mode_state(session.mode.get())),
+        )?;
+        announce_commands(&connection_for_task, &server, &session);
+        Ok(())
     })
 }
 

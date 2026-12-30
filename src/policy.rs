@@ -345,6 +345,52 @@ impl Action {
     }
 }
 
+/// How much a session may do without asking, as chosen in the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionMode {
+    /// As `console.approval` says.
+    #[default]
+    Ask,
+    /// Files are written without asking. Everything else as in `Ask`.
+    AcceptEdits,
+    /// Nothing is changed or run, whatever `console.approval` says.
+    Plan,
+}
+
+impl SessionMode {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::AcceptEdits, Self::Plan];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ask => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.id() == id)
+    }
+}
+
+/// A session's mode, shared so that a change applies to a running turn.
+#[derive(Debug, Clone, Default)]
+pub struct ModeCell(std::sync::Arc<std::sync::Mutex<SessionMode>>);
+
+impl ModeCell {
+    pub fn new(mode: SessionMode) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(mode)))
+    }
+
+    pub fn get(&self) -> SessionMode {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set(&self, mode: SessionMode) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+    }
+}
+
 /// Decides whether an action must be confirmed by the user.
 pub fn needs_approval(policy: ApprovalPolicy, action: Action, allowlisted: bool) -> bool {
     match policy {

@@ -1,12 +1,12 @@
 ---
 type: Module Reference
 title: acp module
-description: The ACP server adapter — sessions, prompt handling, permission requests, streaming updates, and session load.
+description: The ACP server adapter — sessions, modes, slash commands, MCP servers, prompt handling, permission requests, streaming updates, and session load.
 resource: src/acp/mod.rs
 tags: [acp, protocol, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Purpose
@@ -19,7 +19,8 @@ below.
 
 | Entry point | Role |
 |---|---|
-| `serve(config)` | Builds the `Agent` with its handlers and connects over stdio |
+| `serve(config)` | Runs `serve_client` until the client leaves or SIGTERM/SIGINT arrives, then stops the MCP servers |
+| `serve_client(config)` | Builds the `Agent` with its handlers and connects over stdio |
 | `transport()` | `Stdio`, with `HARNESS_WIRE_LOG=1` echoing every JSON-RPC line to stderr |
 | `AcpSink` | Implements the agent's `Sink` trait by sending `session/update` chunks |
 | `AcpApprover` | Implements `Approver` by sending `session/request_permission` |
@@ -28,13 +29,14 @@ below.
 
 | ACP method | Kind | Behaviour |
 |---|---|---|
-| `initialize` | request | Replies with the protocol version, `agent_info`, `prompt_capabilities`, and `load_session(persist)` |
-| `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token. The response carries `config_options`: a `model` select listing every detected model, and a `thought_level` select when the selected model's endpoint configures `reasoning_levels` |
+| `initialize` | request | Replies with the protocol version, `agent_info`, `prompt_capabilities`, `mcp_capabilities` (http, if enabled), and `load_session(persist)` |
+| `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token. The response carries `config_options`: a `model` select listing every detected model, and a `thought_level` select when the selected model's endpoint configures `reasoning_levels`. It also carries `modes`; the commands follow as a notification |
 | `session/set_config_option` | request | Switches the session's model (`config_id == "model"`, a `backend/model` value id) or thinking level (`config_id == "thought_level"`, one of the endpoint's `reasoning_levels`). Unknown ids are warned and ignored; the response and a `ConfigOptionUpdate` notification echo the full options with the new current values |
 | `session/load` | request | Restores a persisted transcript, model and thinking level, **replays** the transcript as notifications, and returns `config_options` |
 | `session/prompt` | request | `spawn`s the turn and returns immediately, running on the session's selected model |
 | `session/cancel` | notification | Cancels the session's cancellation token |
-| `session/set_model`, `session/set_mode` | request (untyped) | Legacy setters acknowledged but not obeyed; the typed `set_config_option` above is the real path |
+| `session/set_mode` | request | Sets the session's mode, also for a running turn. An unknown mode is an error: ignoring it would leave the user believing in a mode that is not set |
+| `session/set_model` | request (untyped) | Legacy setter acknowledged but not obeyed; the typed `set_config_option` above is the real path |
 
 # What a `Session` holds
 
@@ -49,6 +51,9 @@ Session {
     selected_model: Arc<StdMutex<String>>,      // `backend/model`, shared with handlers
     reasoning_effort: Arc<StdMutex<Option<String>>>, // chosen `thought_level`, own lock so a
                                                 // level change never waits on a running turn
+    mode: ModeCell,             // shared with the registry of a running turn
+    mcp: Shared<..Arc<McpTools>>,  // resolves once every MCP server answered or failed
+    mcp_reported: AtomicBool,   // missing servers are reported once
 }
 ```
 
@@ -78,6 +83,18 @@ Stop reason mapping:
 | `Cancelled` | `Cancelled` |
 | `Refusal` | `Refusal` |
 | `Interrupted` | an error: the connection to the model closed early |
+
+# Modes, commands and MCP servers
+
+- **Modes**: `default`, `accept-edits`, `plan`; what they mean is in
+  [policy](/modules/policy.md#session-modes). Stored with the transcript.
+- **Commands**: `announce_commands` sends the user's skills after `session/new` and
+  `session/load`, even an empty list. How a `/name` prompt runs is in
+  [agent](/modules/agent.md#skills).
+- **MCP servers**: `connect_mcp` starts connecting in the background when a session
+  opens, so opening it is not held up; the first prompt waits for the rest. ACP does
+  not store the servers: the client passes them again on `session/load`. See
+  [mcp](/modules/mcp.md).
 
 # Content blocks
 
@@ -131,6 +148,7 @@ newer `token_usage` updates are unstable and only allowed if a client asks for t
 
 `src/acp/mod.rs` unit tests cover `extract_text` (text, resource links, ignored
 blocks, empty prompt) and stop-reason mapping. End-to-end coverage lives in
+`tests/acp_integration.rs` (including modes, commands and MCP) and
 `scripts/acp_smoke.py`; see [build and test](/operations/build-and-test.md).
 
 # Related

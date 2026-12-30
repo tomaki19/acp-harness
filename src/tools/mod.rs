@@ -18,7 +18,10 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::skills::SkillCatalog;
 use crate::config::{ApprovalPolicy, Config};
 use crate::llm::ToolDefinition;
-use crate::policy::{Action, Workspace, command_allowlisted, needs_approval};
+use crate::mcp::McpTools;
+use crate::policy::{
+    Action, ModeCell, SessionMode, Workspace, command_allowlisted, needs_approval,
+};
 
 /// Result of a tool call, as fed back to the model.
 #[derive(Debug, Clone)]
@@ -55,7 +58,7 @@ impl ToolOutcome {
             // Failures are usually at the end, so the tail gets the larger share.
             Tail::Heavy => max_bytes * 2 / 3,
             // A document or a file listing: the head carries the content.
-            Tail::Light => max_bytes / 4,
+            Tail::Light | Tail::Unpaged => max_bytes / 4,
         };
         let head_budget = max_bytes - tail_budget;
 
@@ -83,6 +86,8 @@ pub enum Tail {
     Heavy,
     /// One quarter: for documents and listings, whose content is up front.
     Light,
+    /// As `Light`, for a result that has no offset to continue from.
+    Unpaged,
 }
 
 /// A request for the user's consent.
@@ -149,6 +154,9 @@ pub struct ToolRegistry {
     http: reqwest::Client,
     /// Skills found when the turn started, shared with subagents.
     skills: Arc<SkillCatalog>,
+    /// Tools of the session's MCP servers.
+    mcp: Arc<McpTools>,
+    mode: ModeCell,
     /// Nesting level of the agent using this registry. 0 is the top level.
     depth: usize,
     /// Session this registry belongs to, so the agent loop can persist state
@@ -186,9 +194,33 @@ impl ToolRegistry {
             approver,
             http,
             skills,
+            mcp: Arc::default(),
+            mode: ModeCell::default(),
             depth,
             session_id: session_id.into(),
         })
+    }
+
+    /// Adds what belongs to the session rather than to the configuration.
+    pub fn for_session(mut self, mcp: Arc<McpTools>, mode: ModeCell) -> Self {
+        self.mcp = mcp;
+        self.mode = mode;
+        self
+    }
+
+    pub fn mode(&self) -> SessionMode {
+        self.mode.get()
+    }
+
+    /// Why the session's mode rules out a tool, if it does. A list of what is
+    /// allowed, so that a new tool is refused until someone thought about it.
+    pub fn refused_by_mode(&self, name: &str) -> Option<&'static str> {
+        const PLANNING: [&str; 9] = [
+            "read_file", "list_dir", "search_files", "fetch_url", "skill", "update_notes", "task",
+            "research", "consult",
+        ];
+        (self.mode() == SessionMode::Plan && !PLANNING.contains(&name))
+            .then_some("not available in plan mode, which only reads. Describe the step in your plan instead")
     }
 
     /// The session id the client knows this conversation by.
@@ -212,6 +244,8 @@ impl ToolRegistry {
             approver: self.approver.clone(),
             http: self.http.clone(),
             skills: self.skills.clone(),
+            mcp: self.mcp.clone(),
+            mode: self.mode.clone(),
             depth: self.depth + 1,
             session_id: self.session_id.clone(),
         })
@@ -416,6 +450,8 @@ impl ToolRegistry {
             ));
         }
 
+        tools.extend(self.mcp.definitions());
+        tools.retain(|tool| self.refused_by_mode(&tool.function.name).is_none());
         tools
     }
 
@@ -430,6 +466,9 @@ impl ToolRegistry {
         tool_call_id: &str,
         cancel: &CancellationToken,
     ) -> ToolOutcome {
+        if let Some(reason) = self.refused_by_mode(name) {
+            return ToolOutcome::err(format!("{name} is {reason}."));
+        }
         let limit = self.config.limits.max_tool_output_bytes;
         // Readers still pass through the gate: under `Always` every tool asks, and
     // that is what stops an injected instruction from reading a workspace
@@ -468,11 +507,15 @@ impl ToolRegistry {
             "update_notes" | "task" | "delegate" | "research" => {
                 ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
             }
+            other if self.mcp.find(other).is_some() => {
+                self.call_mcp(other, args, tool_call_id, cancel).await
+            }
             other => ToolOutcome::err(format!("unknown tool {other:?}")),
         };
         let strategy = match name {
             // A build or test failure puts its reason in the final lines.
             "run_command" => Tail::Heavy,
+            name if name.starts_with(crate::mcp::PREFIX) => Tail::Unpaged,
             // Pages, file contents, and search hits are read from the top.
             _ => Tail::Light,
         };
@@ -485,10 +528,54 @@ impl ToolRegistry {
         if !needs_approval(policy, request.action, allowlisted) {
             return None;
         }
+        if self.mode() == SessionMode::AcceptEdits
+            && request.action == Action::Write
+            && request.change.as_ref().is_some_and(|change| !self.is_hidden(&change.path))
+        {
+            return None;
+        }
         match self.approver.approve(&request).await {
             Decision::Allow => None,
             Decision::Reject(reason) => Some(reason),
         }
+    }
+
+    /// Whether a path has a part starting with a dot. Such files configure
+    /// programs outside the sandbox: `.git/hooks` runs at the next commit.
+    fn is_hidden(&self, path: &std::path::Path) -> bool {
+        let inside = self.workspace.roots().iter().find_map(|root| path.strip_prefix(root).ok());
+        inside.is_none_or(|path| {
+            path.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+        })
+    }
+
+    async fn call_mcp(
+        &self,
+        name: &str,
+        args: &Value,
+        tool_call_id: &str,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let (server, tool) = self.mcp.find(name).unwrap_or_default();
+        if let Some(reason) = self
+            .gate(
+                ApprovalRequest {
+                    // What it does is unknown, so it counts as running something.
+                    action: Action::Execute,
+                    tool_call_id: tool_call_id.to_string(),
+                    title: format!("Use {tool} of MCP server {server}"),
+                    detail: args.clone(),
+                    scope: args.to_string(),
+                    change: None,
+                },
+                false,
+            )
+            .await
+        {
+            return ToolOutcome::rejected(reason);
+        }
+        let timeout = std::time::Duration::from_secs(self.config.mcp.tool_timeout_secs.max(1));
+        self.mcp.call(name, args, timeout, cancel).await
     }
 
     async fn write_file(&self, args: &Value, tool_call_id: &str) -> ToolOutcome {

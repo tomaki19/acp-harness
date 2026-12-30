@@ -5,7 +5,7 @@ description: How a prompt travels from an ACP client through the agent loop, the
 tags: [architecture, flow, acp]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T13:35:55Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # The layer stack
@@ -16,10 +16,12 @@ generated:
 | `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs`, `roles.rs`, `decide.rs`, `advise.rs` | no | no |
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `browser.rs` | no | only in `fetch_url` |
+| `mcp` | `src/mcp.rs` | only the `McpServer` type | through `rmcp` |
 | `policy` | `src/policy.rs` | no | no |
 
 The rule that keeps this clean: **the `acp` module is the only place that
-names a protocol type.** Everything below it uses plain Rust. A test can drive a
+names a protocol type.** The one exception is `mcp`, which takes the server list as
+ACP describes it. Everything below it uses plain Rust. A test can drive a
 full turn with `NullSink` and `AutoApprover` and never open a socket.
 
 # A prompt, end to end

@@ -6,7 +6,7 @@ resource: src/config.rs
 tags: [config, module, defaults]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Loading
@@ -168,6 +168,14 @@ ACP on stdin/stdout.
 | `workspace_dirs` | `.agents/skills`, `.claude/skills` | Controlled by the repository; `[]` ignores them |
 | `user_dirs` | `~/.agents/skills` | Absolute or `~/`. The only place outside the workspace the `skill` tool reads |
 | `max_catalog_bytes` | 8192 | Names and descriptions in the prompt |
+
+# `mcp`
+
+| Key | Default | Why |
+|---|---|---|
+| `enabled` | `true` | Connect the [MCP servers](/modules/mcp.md) a client passes in |
+| `connect_timeout_secs` | 30 | Per server, including listing its tools; the first prompt waits this long at most |
+| `tool_timeout_secs` | 600 | Per call |
 
 # Tests
 

@@ -25,6 +25,7 @@ description: Project knowledge for acp-harness, a sandboxed ACP agent harness in
 * [agent module](/modules/agent.md) - The turn loop, `AGENTS.md` and skills, compaction, notes, delegation, and research fan-out.
 * [llm module](/modules/llm.md) - The OpenAI-protocol client, streaming, retries, cancellation, and endpoint quirks.
 * [tools module](/modules/tools.md) - Tool registry, approval gate, output clamping, and every tool's contract.
+* [mcp module](/modules/mcp.md) - The client's MCP servers: connecting, naming, calling, and stopping them.
 * [policy module](/modules/policy.md) - Workspace containment, path resolution, approval policy, and the command allowlist.
 * [config module](/modules/config.md) - Every configuration knob, its default, and why the default is what it is.
 

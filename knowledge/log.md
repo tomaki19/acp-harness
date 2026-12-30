@@ -2,6 +2,12 @@
 
 ## 2026-12-30
 
+* **Create**: Added MCP servers from the client ([mcp](/modules/mcp.md)), session modes
+  ([policy](/modules/policy.md#session-modes)) and skills as slash commands
+  ([agent](/modules/agent.md#skills)). Also documented in [acp](/modules/acp.md),
+  [tools](/modules/tools.md), [config](/modules/config.md),
+  [invariants](/invariants.md) and [open questions](/operations/open-questions.md).
+
 * **Update**: Fixed the 20 findings of a full review, each with a regression test
   where one was possible. Main changes: cut-off answers, keys and credentials,
   what approval prompts show, compaction keeping the task, and resuming with the

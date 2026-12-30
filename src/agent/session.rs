@@ -57,6 +57,8 @@ pub struct PersistedState {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 impl From<&ConversationState> for PersistedState {
@@ -69,6 +71,7 @@ impl From<&ConversationState> for PersistedState {
             advice_calls: state.advice_calls,
             model: state.model.clone(),
             reasoning_effort: state.reasoning_effort.clone(),
+            mode: state.mode.clone(),
         }
     }
 }
@@ -85,6 +88,7 @@ impl From<PersistedState> for ConversationState {
             turns: 0,
             model: persisted.model,
             reasoning_effort: persisted.reasoning_effort,
+            mode: persisted.mode,
         }
     }
 }

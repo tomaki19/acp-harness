@@ -1376,3 +1376,306 @@ fn a_resumed_session_keeps_its_model() {
     harness.prompt(&session, "y");
     assert_eq!(mock.bodies().last().unwrap()["model"], "other");
 }
+
+/// An MCP server over stdio, or over HTTP when given a port file.
+const MCP_SERVER: &str = r#"import json, os, sys
+def answer(m, auth=None):
+    method, i = m.get("method"), m.get("id")
+    if i is None:
+        return None
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": i, "result": result}
+    if method == "initialize":
+        return ok({"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                   "serverInfo": {"name": "demo", "version": "1"}})
+    if method == "tools/list":
+        return ok({"tools": [{"name": n, "description": "DEMO-" + n, "inputSchema": {"type": "object"}}
+                             for n in ("where", "fail")]})
+    if method == "tools/call":
+        p = m["params"]
+        if p["name"] == "fail":
+            return ok({"content": [{"type": "text", "text": "it broke"}], "isError": True})
+        seen = {"args": p.get("arguments"), "cwd": os.getcwd(), "token": os.environ.get("TOKEN"),
+                "key": os.environ.get("HARNESS_API_KEY"), "auth": auth}
+        return ok({"content": [{"type": "text", "text": json.dumps(seen)}]})
+    return {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "no such method"}}
+if len(sys.argv) == 1:
+    for line in sys.stdin:
+        reply = answer(json.loads(line))
+        if reply:
+            print(json.dumps(reply), flush=True)
+else:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(405); self.send_header("Content-Length", "0"); self.end_headers()
+        def do_POST(self):
+            m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reply = answer(m, self.headers.get("X-Token"))
+            body = json.dumps(reply).encode() if reply else b""
+            self.send_response(200 if reply else 202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(server.server_port))
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+    server.serve_forever()
+"#;
+
+fn session_id(response: &serde_json::Value) -> String {
+    response["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("{response}")).to_string()
+}
+
+fn set_mode(harness: &mut Harness, session: &str, mode: &str) -> serde_json::Value {
+    let id = harness
+        .request("session/set_mode", serde_json::json!({ "sessionId": session, "modeId": mode }));
+    harness.wait_response(id, Duration::from_secs(30))
+}
+
+fn tool_names(body: &serde_json::Value) -> Vec<&str> {
+    let tools = body["tools"].as_array().expect("tools");
+    tools.iter().filter_map(|tool| tool["function"]["name"].as_str()).collect()
+}
+
+/// The last tool results the model was sent, oldest first.
+fn tool_results(mock: &MockOpenAi) -> Vec<String> {
+    let bodies = mock.bodies();
+    let messages = bodies.last().unwrap()["messages"].as_array().unwrap().clone();
+    let results = messages.iter().filter(|message| message["role"] == "tool");
+    results.map(|message| message["content"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn tools_of_a_client_mcp_server_are_offered_and_ask_for_approval() {
+    let ws = workspace("mcp");
+    let bin = workspace("mcp-bin");
+    let script = bin.path().join("server.py");
+    std::fs::write(&script, MCP_SERVER).unwrap();
+    let mock = MockOpenAi::start(
+        vec![call("mcp__demo__where", r#"{"x": 1}"#), call("mcp__demo__fail", "{}")],
+        vec![],
+    );
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let response = harness.open_session(
+        ws.path(),
+        serde_json::json!([
+            { "name": "demo", "command": "python3", "args": [script],
+              "env": [{ "name": "TOKEN", "value": "secret" }] },
+            { "name": "gone", "command": "/no/such/program", "args": [], "env": [] },
+        ]),
+    );
+    let session = session_id(&response);
+    let turn = harness.prompt(&session, "x");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+
+    assert!(tool_names(&mock.bodies()[0]).contains(&"mcp__demo__where"));
+    assert_eq!(harness.permissions_answered, 2);
+    let asked = &harness.permissions[0]["params"]["toolCall"];
+    assert_eq!(asked["title"], "Use where of MCP server demo");
+    assert_eq!(asked["rawInput"]["x"], 1);
+
+    let results = tool_results(&mock);
+    let seen: serde_json::Value = serde_json::from_str(&results[0]).expect(&results[0]);
+    assert_eq!((&seen["args"]["x"], &seen["token"]), (&1.into(), &"secret".into()), "{seen}");
+    assert_eq!(seen["key"], serde_json::Value::Null, "the harness's own key stays here");
+    let cwd = std::path::Path::new(seen["cwd"].as_str().unwrap());
+    assert_eq!(cwd, ws.path().canonicalize().unwrap());
+    assert!(results[1].contains("[error]") && results[1].contains("it broke"), "{}", results[1]);
+
+    let thoughts: String = harness
+        .updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_thought_chunk")
+        .filter_map(|update| update["content"]["text"].as_str())
+        .collect();
+    assert!(thoughts.contains("MCP server gone is not available"), "{thoughts}");
+}
+
+#[test]
+fn an_http_mcp_server_gets_its_headers() {
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let bin = workspace("mcp-http");
+    let (script, port) = (bin.path().join("server.py"), bin.path().join("port"));
+    std::fs::write(&script, MCP_SERVER).unwrap();
+    let _server = Stop(Command::new("python3").arg(&script).arg(&port).spawn().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !port.exists() {
+        assert!(std::time::Instant::now() < deadline, "the server did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let url = format!("http://127.0.0.1:{}/mcp", std::fs::read_to_string(&port).unwrap());
+
+    let ws = workspace("mcp-http-ws");
+    let mock = MockOpenAi::start(vec![call("mcp__web__where", "{}")], vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let response = harness.open_session(
+        ws.path(),
+        serde_json::json!([{ "type": "http", "name": "web", "url": url,
+                             "headers": [{ "name": "X-Token", "value": "T-1" }] }]),
+    );
+    harness.prompt(&session_id(&response), "x");
+    let results = tool_results(&mock);
+    assert!(results[0].contains(r#""auth": "T-1""#), "{results:?}");
+}
+
+#[test]
+fn plan_mode_only_reads_whatever_the_configuration_allows() {
+    let write_it = || call("write_file", r#"{"path": "a", "content": "x"}"#);
+    let mock = MockOpenAi::start(
+        vec![
+            write_it(),
+            call("run_command", r#"{"command": "touch b"}"#),
+            StreamStep::Text("the plan".into()),
+            write_it(),
+        ],
+        vec![],
+    );
+    let ws = workspace("plan");
+    let config =
+        config_for(&mock, 10, 0.65).replace("approval = \"on_write_or_execute\"", "approval = \"never\"");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let response = harness.open_session(ws.path(), serde_json::json!([]));
+    let session = session_id(&response);
+    let modes = &response["result"]["modes"];
+    assert_eq!(modes["currentModeId"], "default", "{response}");
+    assert_eq!(modes["availableModes"].as_array().unwrap().len(), 3);
+
+    assert!(set_mode(&mut harness, &session, "yolo").get("error").is_some());
+    assert!(set_mode(&mut harness, &session, "plan").get("result").is_some());
+    harness.prompt(&session, "x");
+    assert!(!ws.path().join("a").exists() && !ws.path().join("b").exists());
+    let first = &mock.bodies()[0];
+    let names = tool_names(first);
+    assert!(names.contains(&"read_file"), "{names:?}");
+    assert!(!names.contains(&"write_file") && !names.contains(&"run_command"), "{names:?}");
+    assert!(system_prompt_of(&mock, 0).contains("## Plan mode"));
+
+    // A resumed session is still planning.
+    drop(harness);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    harness.start_session(ws.path());
+    let id = harness.request(
+        "session/load",
+        serde_json::json!({ "sessionId": session, "cwd": ws.path(), "mcpServers": [] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert_eq!(response["result"]["modes"]["currentModeId"], "plan", "{response}");
+
+    set_mode(&mut harness, &session, "default");
+    harness.prompt(&session, "go");
+    assert!(ws.path().join("a").exists());
+}
+
+#[test]
+fn accept_edits_mode_still_asks_for_hidden_files_and_commands() {
+    let mock = MockOpenAi::start(
+        vec![
+            call("write_file", r#"{"path": "src/a", "content": "x"}"#),
+            call("edit_file", r#"{"path": "src/a", "old_string": "x", "new_string": "y"}"#),
+            call("write_file", r#"{"path": ".git/hooks/pre-commit", "content": "x"}"#),
+            call("run_command", r#"{"command": "true"}"#),
+            call("remove_path", r#"{"path": "src/a"}"#),
+        ],
+        vec![],
+    );
+    let ws = workspace("accept-edits");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    set_mode(&mut harness, &session, "accept-edits");
+    harness.prompt(&session, "x");
+    let asked: Vec<&str> = harness
+        .permissions
+        .iter()
+        .map(|request| request["params"]["toolCall"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["Write .git/hooks/pre-commit (1 bytes)", "Run: true", "Delete src/a"]);
+}
+
+#[test]
+fn a_skill_is_a_slash_command() {
+    let ws = workspace("commands");
+    write(
+        ws.path(),
+        ".agents/skills/greet/SKILL.md",
+        "---\nname: greet\ndescription: Says hello\ndisable-model-invocation: true\n---\nSAY-HELLO-TO\n",
+    );
+    let mock = MockOpenAi::start(vec![StreamStep::Text("hello".into())], vec![]);
+    let config =
+        config_for(&mock, 10, 0.65).replace("approval = \"on_write_or_execute\"", "approval = \"always\"");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    let is_greet = |command: &serde_json::Value| command["name"] == "greet";
+    harness.wait_update(
+        |update| {
+            update["sessionUpdate"] == "available_commands_update"
+                && update["availableCommands"].as_array().unwrap().iter().any(is_greet)
+        },
+        Duration::from_secs(10),
+    );
+    harness.prompt(&session, "/greet Bob");
+
+    assert_eq!(harness.permissions_answered, 0, "the user asked for it by name");
+    assert_eq!(mock.request_count(), 1, "loaded before the model is asked");
+    assert!(!system_prompt_of(&mock, 0).contains("greet"));
+    let bodies = mock.bodies();
+    let messages = bodies[0]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages.iter().map(|message| message["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(messages[1]["content"], "/greet Bob");
+    let skill = messages[3]["content"].as_str().unwrap();
+    assert!(skill.contains("SAY-HELLO-TO") && skill.contains("Arguments: Bob"), "{skill}");
+}
+
+/// A server that never reads its input does not notice that the harness ended,
+/// and one may ignore being asked to stop.
+#[test]
+fn mcp_servers_end_with_the_harness() {
+    let case = |by_signal: bool, connected: bool| {
+        let ws = workspace("mcp-end");
+        std::fs::write(ws.path().join("server.py"), MCP_SERVER).unwrap();
+        let pid_file = ws.path().join("pid");
+        let mock = MockOpenAi::start(vec![], vec![]);
+        let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+        // The real server is a child of a launcher, as with npx.
+        let script = format!(
+            "trap '' TERM; sleep 300 & echo $! > pid.tmp; mv pid.tmp pid; {} wait",
+            if connected { "python3 server.py;" } else { "" }
+        );
+        let response = harness.open_session(
+            ws.path(),
+            serde_json::json!([{ "name": "s", "command": "sh", "args": ["-c", script], "env": [] }]),
+        );
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what} (by_signal: {by_signal}, connected: {connected})");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for("the server did not start", &|| pid_file.exists());
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        if connected {
+            harness.prompt(&session_id(&response), "x");
+            assert!(tool_names(&mock.bodies()[0]).contains(&"mcp__s__where"));
+        }
+        assert!(running());
+        harness.end(by_signal);
+        wait_for("the server runs on", &|| !running());
+    };
+    std::thread::scope(|scope| {
+        for (by_signal, connected) in [(false, false), (true, false), (false, true), (true, true)] {
+            scope.spawn(move || case(by_signal, connected));
+        }
+    });
+}

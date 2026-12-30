@@ -5,7 +5,7 @@ description: Constraints that must hold. Each one exists because breaking it pro
 tags: [invariants, safety, must-read]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:00:00Z
+  at: 2026-12-30T17:11:37Z
 ---
 
 # Why this file exists
@@ -99,6 +99,24 @@ request is answered with an option the peer offered, never a wider one.
 
 Anything that can mutate state is gated: write, edit, delete, and execute. Reads
 and fetches are gated only under `approval = "always"`.
+
+# MCP servers
+
+- **Every call goes through the gate as `Execute`.** Annotations such as
+  `readOnlyHint` are written by the server and decide nothing.
+- **Tool names start with `mcp__`**, so a server cannot replace a built-in tool.
+- **The harness's key is not passed on.** `HARNESS_API_KEY` is removed from a
+  server's environment.
+- **A relative program is resolved where the harness runs, not in the workspace**, or
+  a cloned repository could supply it.
+- **Servers end with the harness.** Closing their input is not enough for all of
+  them, so `stop_all` signals their process groups, waits two seconds, and kills what
+  is left. Every way out of `serve` calls it.
+
+# Session modes
+
+**Plan mode changes nothing, whatever `console.approval` says.** Its list names the
+tools that are allowed, never those that are not.
 
 # Sandbox
 
