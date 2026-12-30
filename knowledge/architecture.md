@@ -37,6 +37,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
        c llm.stream(request, cancel)      → LlmEvent::Text / Reasoning deltas
        d sink.text / sink.reasoning       → acp sends session/update chunks
        e if the turn has tool calls:
+           for each call, in arrival order:
            tools.execute(name, args, cancel, approver)
              policy::resolve(path)        → canonical path inside a root
              gate(action, ...)            → approver.approve → ACP permission request

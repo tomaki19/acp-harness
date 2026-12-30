@@ -11,7 +11,7 @@ mod common;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{config_for, update_kinds, Harness, MockOpenAi, StreamStep};
+use common::{config_for, update_kinds, Harness, MockCall, MockOpenAi, StreamStep};
 
 fn workspace(tag: &str) -> tempfile::TempDir {
     tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir ({tag}): {e}"))
@@ -45,6 +45,90 @@ fn a_prompt_round_trips_through_approval_to_a_file() {
     let path = ws.path().join("notes.txt");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
     assert!(turn.text.contains("wrote the file"), "{:?}", turn.text);
+}
+
+/// A batch is one iteration: the loop counts model calls, not tool calls. That
+/// is the whole reason the system prompt asks for batching, and it has to hold
+/// even when a call in the batch fails — every announced call gets a result, in
+/// arrival order, or the transcript is malformed for every later request.
+#[test]
+fn a_batch_of_calls_costs_one_iteration_and_keeps_their_order() {
+    let mock = MockOpenAi::start(
+        vec![
+            StreamStep::ToolCalls(vec![
+                MockCall { name: "read_file".into(), arguments: r#"{"path": "a.txt"}"#.into() },
+                MockCall { name: "read_file".into(), arguments: r#"{"path": "b.txt"}"#.into() },
+                MockCall { name: "read_file".into(), arguments: r#"{"path": "gone.txt"}"#.into() },
+            ]),
+            StreamStep::Text("read both".into()),
+        ],
+        vec![],
+    );
+    let ws = workspace("batching");
+    std::fs::write(ws.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(ws.path().join("b.txt"), "beta\n").unwrap();
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+
+    let turn = harness.prompt(&session, "read a.txt and b.txt");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    assert_eq!(mock.request_count(), 2, "three calls in one message must be one iteration");
+
+    let bodies = mock.bodies();
+    let messages = bodies[1]["messages"].as_array().expect("messages");
+    let results = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 3, "every announced call needs a result: {messages:#?}");
+    assert!(results[0].contains("alpha"), "{results:?}");
+    assert!(results[1].contains("beta"), "{results:?}");
+    assert!(results[2].starts_with("[error]"), "the missing file is an error: {results:?}");
+}
+
+/// A reasoning trace is re-sent on every request, and thinking models emit long
+/// ones. History keeps the trace of the message the model continues from and
+/// drops the rest, so the endpoint never pays for a trace twice.
+#[test]
+fn older_reasoning_traces_are_not_resent() {
+    let mock = MockOpenAi::start(
+        vec![
+            StreamStep::ThinkingToolCall {
+                think: "first look at a".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path": "a.txt"}"#.into(),
+            },
+            StreamStep::ThinkingToolCall {
+                think: "now b".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path": "b.txt"}"#.into(),
+            },
+            StreamStep::Text("done".into()),
+        ],
+        vec![],
+    );
+    let ws = workspace("reasoning-trim");
+    std::fs::write(ws.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(ws.path().join("b.txt"), "beta\n").unwrap();
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+
+    let turn = harness.prompt(&session, "read both files");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+
+    let bodies = mock.bodies();
+    let traces = |request: usize| {
+        bodies[request]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["reasoning_content"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert!(traces(0).is_empty(), "no history yet: {:?}", traces(0));
+    assert_eq!(traces(1), vec!["first look at a"], "the trace just produced is kept");
+    assert_eq!(traces(2), vec!["now b"], "the older trace must be gone: {:?}", traces(2));
 }
 
 /// Cancellation must reach the sandboxed command and end the turn promptly.
@@ -320,6 +404,184 @@ enabled = false
         !mock.bodies().iter().any(|body| body["model"] == "mock-model" && body["stream"] == true),
         "the default mock should not have served the prompt after the switch"
     );
+}
+
+/// A session advertises a `thought_level` selector when the endpoint configures
+/// reasoning levels, and the client's choice reaches the model as
+/// `reasoning_effort`. Without levels, no selector is offered at all.
+#[test]
+fn thinking_level_is_advertised_and_reaches_the_model() {
+    let mock = MockOpenAi::start(
+        vec![
+            StreamStep::Text("first".into()),
+            StreamStep::Text("second".into()),
+        ],
+        vec![],
+    );
+    let ws = workspace("thought-level");
+    let config = config_for(&mock, 10, 0.65)
+        .replace("model = \"mock-model\"", "model = \"mock-model\"\nreasoning_levels = [\"low\", \"high\"]");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+
+    // The selector is advertised alongside the model, with the first level
+    // as the default.
+    let id = harness.request(
+        "session/new",
+        serde_json::json!({ "cwd": ws.path(), "mcpServers": [] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    let options = response["result"]["configOptions"].as_array().expect("configOptions");
+    let thought = options
+        .iter()
+        .find(|o| o["category"] == "thought_level")
+        .expect("a thought_level option is advertised");
+    assert_eq!(thought["id"], "thought_level", "{thought}");
+    assert_eq!(thought["currentValue"], "low", "{thought}");
+    let values: Vec<&str> =
+        thought["options"].as_array().unwrap().iter().filter_map(|v| v["value"].as_str()).collect();
+    assert_eq!(values, vec!["low", "high"], "{thought}");
+
+    // Before any selection, the default level is sent.
+    let turn = harness.prompt(&session, "say first");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    assert_eq!(mock.bodies()[0]["reasoning_effort"], "low");
+
+    // The client picks the other level.
+    let id = harness.request(
+        "session/set_config_option",
+        serde_json::json!({
+            "sessionId": session,
+            "configId": "thought_level",
+            "value": "high",
+        }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    let thought = response["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["category"] == "thought_level")
+        .expect("thought_level in the switch response");
+    assert_eq!(thought["currentValue"], "high", "{response}");
+
+    // The next turn carries the selected level.
+    let turn = harness.prompt(&session, "say second");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    assert_eq!(mock.bodies()[1]["reasoning_effort"], "high");
+}
+
+/// Without `reasoning_levels` the harness offers no thinking selector, and
+/// requests carry no `reasoning_effort` at all.
+#[test]
+fn no_thinking_selector_without_levels() {
+    let mock = MockOpenAi::start(vec![StreamStep::Text("ok".into())], vec![]);
+    let ws = workspace("no-thought-level");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+
+    let turn = harness.prompt(&session, "say ok");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    let bodies = mock.bodies();
+    assert!(
+        bodies.iter().all(|body| body.get("reasoning_effort").is_none()),
+        "no reasoning_effort should be sent; bodies: {bodies:?}"
+    );
+}
+
+/// A level chosen on one model is not sent to another whose endpoint
+/// advertises none, and the selector follows the selected model: it appears
+/// and disappears as the client switches between endpoints.
+#[test]
+fn thinking_level_follows_the_selected_model() {
+    let thinking = MockOpenAi::start_with_models(
+        vec![StreamStep::Text("a".into())],
+        vec![],
+        vec!["think-model".into()],
+    );
+    let plain = MockOpenAi::start_with_models(
+        vec![StreamStep::Text("b".into())],
+        vec![],
+        vec!["plain-model".into()],
+    );
+    let ws = workspace("thought-level-switch");
+    let config = format!(
+        r#"[llm]
+base_url = "{a}"
+model = "think-model"
+reasoning_levels = ["low", "high"]
+
+[[backends]]
+name = "plain"
+base_url = "{b}"
+model = "plain-model"
+reasoning_levels = []
+
+[session]
+persist = true
+
+[limits]
+context_budget = 100000
+max_iterations = 10
+
+[console]
+approval = "on_write_or_execute"
+
+[browser]
+enabled = false
+"#,
+        a = thinking.base_url(),
+        b = plain.base_url(),
+    );
+    let mut harness = Harness::spawn(&thinking, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+
+    // Pick the non-default level on the thinking endpoint.
+    let id = harness.request(
+        "session/set_config_option",
+        serde_json::json!({ "sessionId": session, "configId": "thought_level", "value": "high" }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert!(
+        response["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["category"] == "thought_level" && o["currentValue"] == "high"),
+        "{response}"
+    );
+
+    // Switch to the endpoint without levels: no selector is advertised, and
+    // its requests carry no reasoning_effort.
+    select_model(&mut harness, &session, "plain/plain-model");
+    let id = harness.request(
+        "session/set_config_option",
+        serde_json::json!({ "sessionId": session, "configId": "model", "value": "plain/plain-model" }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert!(
+        !response["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["category"] == "thought_level"),
+        "no thought_level should be advertised for a model without levels: {response}"
+    );
+    let turn = harness.prompt(&session, "say b");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    assert!(
+        plain.bodies().iter().all(|body| body.get("reasoning_effort").is_none()),
+        "the plain endpoint must not receive reasoning_effort; bodies: {:?}",
+        plain.bodies()
+    );
+
+    // Switch back: the selector returns, still on the chosen level, and the
+    // thinking endpoint receives it again.
+    select_model(&mut harness, &session, "default/think-model");
+    let turn = harness.prompt(&session, "say a");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{turn:?}");
+    let bodies = thinking.bodies();
+    assert_eq!(bodies.last().unwrap()["reasoning_effort"], "high", "bodies: {bodies:?}");
 }
 
 /// The system prompt of the n-th request the endpoint received.

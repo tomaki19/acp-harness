@@ -22,9 +22,22 @@ pub enum StreamStep {
     Text(String),
     /// One tool call with complete arguments.
     ToolCall { name: String, arguments: String },
+    /// Several tool calls in one assistant message: the batched shape the
+    /// system prompt asks for, and one iteration of the turn budget.
+    ToolCalls(Vec<MockCall>),
+    /// A reasoning trace followed by one tool call, as a thinking model streams
+    /// it. The trace is what history trimming has to drop from older messages.
+    ThinkingToolCall { think: String, name: String, arguments: String },
     /// HTTP 400 with an overflow message, as an endpoint that cannot fit the
     /// prompt would send.
     Overflow,
+}
+
+/// One call inside a batched assistant message.
+#[derive(Debug, Clone)]
+pub struct MockCall {
+    pub name: String,
+    pub arguments: String,
 }
 
 /// One scripted answer for a non-streaming request (the summariser).
@@ -134,6 +147,10 @@ fn serve_connection(
         let (status, payload) = match step {
             Some(StreamStep::Text(text)) => (200, sse_text(&text)),
             Some(StreamStep::ToolCall { name, arguments }) => (200, sse_tool_call(&name, &arguments)),
+            Some(StreamStep::ToolCalls(calls)) => (200, sse_tool_calls(&calls)),
+            Some(StreamStep::ThinkingToolCall { think, name, arguments }) => {
+                (200, sse_thinking_tool_call(&think, &name, &arguments))
+            }
             Some(StreamStep::Overflow) => (400, overflow_body().into_bytes()),
             // A script that ran out is a plain completion: tests that do not
             // care about later answers should not need to script each one.
@@ -239,6 +256,33 @@ fn sse_tool_call(name: &str, arguments: &str) -> Vec<u8> {
     let mut out = sse_frame(serde_json::json!({ "tool_calls": [call] }), "");
     out.push_str(&sse_frame(serde_json::json!({}), "tool_calls"));
     out.push_str("data: [DONE]\n\n");
+    out.into_bytes()
+}
+
+/// A whole batch of calls in a single frame, each with its own index and id.
+fn sse_tool_calls(calls: &[MockCall]) -> Vec<u8> {
+    let calls = calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            serde_json::json!({
+                "index": index,
+                "id": format!("call_mock_{index}"),
+                "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments },
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut out = sse_frame(serde_json::json!({ "tool_calls": calls }), "");
+    out.push_str(&sse_frame(serde_json::json!({}), "tool_calls"));
+    out.push_str("data: [DONE]\n\n");
+    out.into_bytes()
+}
+
+/// A reasoning delta, then the same call a plain `sse_tool_call` sends.
+fn sse_thinking_tool_call(think: &str, name: &str, arguments: &str) -> Vec<u8> {
+    let mut out = sse_frame(serde_json::json!({ "reasoning_content": think }), "");
+    out.push_str(&String::from_utf8(sse_tool_call(name, arguments)).expect("utf-8"));
     out.into_bytes()
 }
 

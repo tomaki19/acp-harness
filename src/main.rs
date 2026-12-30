@@ -341,12 +341,20 @@ model = "Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL"
 max_tokens_field = "max_tokens"
 # Some endpoints reject an assistant message carrying reasoning_content.
 echo_reasoning = true
+# Reasoning levels the endpoint accepts, offered to the client as a thinking
+# selector and sent as `reasoning_effort`. The first entry is the default.
+# Leave unset for models that cannot think; then no selector is offered.
+# reasoning_levels = ["low", "medium", "high"]
 # Ask for token counts. Set false for an endpoint that rejects `stream_options`.
 report_usage = true
 request_timeout_secs = 600
 
 [limits]
 max_iterations = 80
+# Assistant messages whose reasoning trace stays in history. Older traces are
+# re-sent on every request and cost as much as the answers they led to.
+# 0 keeps none, for endpoints that reject `reasoning_content`.
+keep_reasoning_messages = 1
 # The model's real context window, in tokens.
 context_budget = 131072
 # Compact once usage passes this fraction of the budget.
@@ -461,3 +469,19 @@ max_catalog_bytes = 8192
 # max_calls_per_session = 20
 # max_context_tokens = 6000
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_written_example_config_loads() {
+        // `deny_unknown_fields` means a template that drifts from the struct
+        // produces a config the harness cannot start with. Nothing else parses
+        // this string before a user does.
+        let config: acp_harness::config::Config = toml::from_str(EXAMPLE_CONFIG)
+            .expect("EXAMPLE_CONFIG must parse as a Config");
+        assert_eq!(config.limits.max_iterations, 80);
+        assert_eq!(config.limits.keep_reasoning_messages, 1);
+    }
+}

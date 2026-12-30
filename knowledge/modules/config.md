@@ -35,6 +35,7 @@ value. `temperature` is `None` by default for exactly this reason.
 | `max_tokens` | unset | Server default |
 | `max_tokens_field` | `max_tokens` | `max_completion_tokens` for OpenAI reasoning models |
 | `echo_reasoning` | `true` | Some endpoints reject `reasoning_content` in history |
+| `reasoning_levels` | empty | Levels offered to the client as a thinking selector and sent as `reasoning_effort`; the first is the default |
 | `report_usage` | `true` | Sends `stream_options.include_usage`; false for endpoints that refuse it. A backend can override it |
 | `request_timeout_secs` | 3600 | A long local generation can exceed any sane request timeout |
 | `read_timeout_secs` | 120 | The useful knob for slow models: gap between chunks |
@@ -54,7 +55,7 @@ always come from `[llm]`. `[llm]` itself is always the backend named `default`.
 | `base_url` | *(required)* | Same shape as `[llm].base_url`, including the API prefix |
 | `model` | inherits `[llm].model` | Model for this backend when it is probed or selected |
 | `api_key` | inherits | Sent as a bearer token when present |
-| `temperature`, `max_tokens`, `max_tokens_field`, `echo_reasoning` | inherit | Per-endpoint request shape |
+| `temperature`, `max_tokens`, `max_tokens_field`, `echo_reasoning`, `reasoning_levels` | inherit | Per-endpoint request shape |
 
 A backend that cannot be reached at startup is skipped with a warning; the
 harness still starts with the models it could detect.
@@ -87,6 +88,7 @@ An empty `api_key` on a backend sends no key; an unset one inherits the key of
 | Key | Default | Why |
 |---|---|---|
 | `max_iterations` | 80 | Tool-calling iterations in one prompt turn |
+| `keep_reasoning_messages` | 1 | Assistant messages whose reasoning trace stays in history; older traces are dropped, since every request re-sends them |
 | `context_budget` | 131072 | Total window, in tokens |
 | `compact_threshold` | 0.65 | Compact at 65% — headroom before the endpoint refuses |
 | `keep_recent_messages` | 10 | Verbatim tail preserved by compaction |

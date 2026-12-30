@@ -58,6 +58,10 @@ struct Session {
     /// The selected model as a `backend/model` catalog id, shared with the
     /// request handlers and the prompt task.
     selected_model: Arc<StdMutex<String>>,
+    /// The reasoning level the client selected, as a `thought_level` value.
+    /// Held apart from the conversation state so a level change never waits on
+    /// a running turn, which holds the state lock for its whole duration.
+    reasoning_effort: Arc<StdMutex<Option<String>>>,
 }
 
 /// Cross-session server state.
@@ -362,7 +366,12 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                             Ok(selected) => selected.clone(),
                             Err(_) => new_server.agent.catalog().default_value_id.clone(),
                         };
-                        let options = vec![model_config_option(new_server.agent.catalog(), &selected)];
+                        let options = config_options(
+                            &new_server.agent,
+                            new_server.agent.catalog(),
+                            &selected,
+                            None,
+                        );
                         if let Err(error) = new_server.insert(session) {
                             return responder.respond_with_internal_error(error);
                         }
@@ -427,11 +436,47 @@ pub async fn serve(config: Config) -> AcpResult<()> {
                         );
                     }
                 }
+                if request.config_id.0.as_ref() == THOUGHT_LEVEL_ID
+                    && let SessionConfigOptionValue::ValueId { value } = &request.value
+                {
+                    let level = value.0.to_string();
+                    let selected = match session.selected_model.lock() {
+                        Ok(selected) => selected.clone(),
+                        Err(_) => config_server.agent.catalog().default_value_id.clone(),
+                    };
+                    let levels = config_server.agent.reasoning_levels(&selected);
+                    if levels.iter().any(|l| l == &level) {
+                        match session.reasoning_effort.lock() {
+                            Ok(mut effort) => *effort = Some(level.clone()),
+                            Err(_) => {
+                                return responder.respond_with_internal_error(
+                                    "session thinking level poisoned",
+                                );
+                            }
+                        }
+                        tracing::info!(session = %session.id.0, %level, "thinking level selected");
+                    } else {
+                        tracing::warn!(
+                            session = %session.id.0,
+                            value = %level,
+                            "client chose an unknown thinking level; keeping the current one"
+                        );
+                    }
+                }
                 let selected = match session.selected_model.lock() {
                     Ok(selected) => selected.clone(),
                     Err(_) => config_server.agent.catalog().default_value_id.clone(),
                 };
-                let options = vec![model_config_option(config_server.agent.catalog(), &selected)];
+                let effort = match session.reasoning_effort.lock() {
+                    Ok(effort) => effort.clone(),
+                    Err(_) => None,
+                };
+                let options = config_options(
+                    &config_server.agent,
+                    config_server.agent.catalog(),
+                    &selected,
+                    effort.as_deref(),
+                );
                 // Echo the new state as a notification too, for clients that
                 // do not read the response payload.
                 let notification = SessionNotification::new(
@@ -511,6 +556,7 @@ fn create_session(server: &Server, request: &NewSessionRequest) -> Result<Arc<Se
         selected_model: Arc::new(StdMutex::new(
             server.agent.catalog().default_value_id.clone(),
         )),
+        reasoning_effort: Arc::new(StdMutex::new(None)),
     }))
 }
 
@@ -532,6 +578,67 @@ fn model_config_option(catalog: &ModelCatalog, selected: &str) -> SessionConfigO
     )
     .category(SessionConfigOptionCategory::Model)
     .description("Model served by the harness's configured backends")
+}
+
+/// The config id of the reasoning-level selector.
+const THOUGHT_LEVEL_ID: &str = "thought_level";
+
+/// Builds the `thought_level` select option for the selected model's endpoint,
+/// or `None` when that endpoint advertises no reasoning levels. Paseo and other
+/// ACP clients render this category as the thinking/reasoning level picker.
+fn thought_level_config_option(
+    agent: &HarnessAgent,
+    selected: &str,
+    current: Option<&str>,
+) -> Option<SessionConfigOption> {
+    let levels = agent.reasoning_levels(selected);
+    if levels.is_empty() {
+        return None;
+    }
+    let current = current
+        .filter(|level| levels.iter().any(|l| l == level))
+        .or_else(|| levels.first().map(String::as_str))
+        .unwrap_or_default();
+    let options: Vec<SessionConfigSelectOption> = levels
+        .iter()
+        .map(|level| {
+            SessionConfigSelectOption::new(level.clone(), capitalize(level))
+                .description(format!("sent as reasoning_effort = {level:?}"))
+        })
+        .collect();
+    Some(
+        SessionConfigOption::select(
+            THOUGHT_LEVEL_ID,
+            "Thinking",
+            current.to_string(),
+            SessionConfigSelectOptions::Ungrouped(options),
+        )
+        .category(SessionConfigOptionCategory::ThoughtLevel)
+        .description("How much the model may think before answering"),
+    )
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Every config option the harness advertises for a session: the model picker
+/// and, when the selected model's endpoint supports it, the thinking level.
+fn config_options(
+    agent: &HarnessAgent,
+    catalog: &ModelCatalog,
+    selected: &str,
+    effort: Option<&str>,
+) -> Vec<SessionConfigOption> {
+    let mut options = vec![model_config_option(catalog, selected)];
+    if let Some(option) = thought_level_config_option(agent, selected, effort) {
+        options.push(option);
+    }
+    options
 }
 
 /// `session/prompt`, answered with plain JSON.
@@ -628,6 +735,10 @@ fn handle_prompt(
         Ok(selected) => Some(selected.clone()),
         Err(_) => None,
     };
+    let effort = match session.reasoning_effort.lock() {
+        Ok(effort) => effort.clone(),
+        Err(_) => None,
+    };
     let server = server.clone();
 
     connection.spawn(async move {
@@ -641,6 +752,7 @@ fn handle_prompt(
                 &sink,
                 &cancel,
                 selected.as_deref(),
+                effort.as_deref(),
             )
             .await;
         // Release the slot only once the turn is over.
@@ -754,6 +866,7 @@ fn handle_load_session(
             selected_model: Arc::new(StdMutex::new(
                 server.agent.catalog().default_value_id.clone(),
             )),
+            reasoning_effort: Arc::new(StdMutex::new(None)),
         });
         if let Err(error) = server.insert(session) {
             responder.respond_with_internal_error(error)?;

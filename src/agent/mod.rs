@@ -172,6 +172,48 @@ impl Agent {
         &self.catalog
     }
 
+    /// The reasoning levels the endpoint of a selection advertises, via
+    /// `[llm].reasoning_levels` or a backend's own list. Empty when the
+    /// endpoint supports none, in which case no selector is offered.
+    ///
+    /// Config only: this runs on every `set_config_option`, so it must not
+    /// build the endpoint clients that [`Agent::roles`] does.
+    pub fn reasoning_levels(&self, selection: &str) -> Vec<String> {
+        let selected =
+            if selection.is_empty() { self.catalog.default_value_id.as_str() } else { selection };
+        // A virtual model's levels are its driver's.
+        let driver = match self.catalog.find(selected) {
+            Some(entry) if entry.backend == models::VIRTUAL => {
+                self.config.virtual_models.iter().find(|d| d.name == entry.model)
+                    .and_then(|d| self.config.split_model_id(&d.driver))
+                    .map(|(llm, _)| llm)
+                    .unwrap_or_else(|| self.config.llm.clone())
+            }
+            _ => self.binding_llm(selected),
+        };
+        driver.reasoning_levels
+    }
+
+    /// The endpoint config a selection resolves to, without building a client.
+    fn binding_llm(&self, selection: &str) -> LlmConfig {
+        let backend = match self.catalog.find(selection) {
+            Some(entry) => entry.backend.as_str(),
+            None => match selection.split_once('/') {
+                Some(("default", _)) => "default",
+                _ => return self.config.llm.clone(),
+            },
+        };
+        if backend == "default" {
+            return self.config.llm.clone();
+        }
+        self.config
+            .backends
+            .iter()
+            .find(|b| b.name == backend)
+            .map(|b| b.resolve(&self.config.llm))
+            .unwrap_or_else(|| self.config.llm.clone())
+    }
+
     /// Resolves a session's selection (`backend/model`) to a concrete binding.
     ///
     /// Unknown or missing selections fall back to the configured default
@@ -245,11 +287,14 @@ impl Agent {
         sink: &dyn EventSink,
         cancel: &CancellationToken,
         model: Option<&str>,
+        reasoning_effort: Option<&str>,
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
         let meter = UsageMeter::default();
-        let roles = self.roles(model).metered(&meter);
+        let mut roles = self.roles(model);
+        roles.reasoning_effort = reasoning_effort.map(str::to_string);
+        let roles = roles.metered(&meter);
         let mut result = self.drive(state, registry, approver, sink, cancel, &roles).await;
         if let Ok(turn) = &mut result {
             turn.usage = meter.total();
@@ -336,7 +381,9 @@ impl Agent {
             // Context upkeep happens before the call, so the request we build
             // is the one that was measured. The system prompt and tool schemas
             // are counted too: they are sent on every request and are not part
-            // of the message list.
+            // of the message list. Tracing is dropped first, so what is
+            // measured is what will be sent.
+            context::trim_reasoning(state, limits.keep_reasoning_messages);
             let tools = offered_tools(registry, roles);
             let overhead = system_message(state, registry, &instructions)
                 .estimated_tokens()
@@ -372,7 +419,14 @@ impl Agent {
                 }
             }
 
-            let request = self.build_request(binding, state, registry, &instructions, tools);
+            let request = self.build_request(
+                binding,
+                state,
+                registry,
+                &instructions,
+                tools,
+                roles,
+            );
 
             // The client has already seen these deltas. A retry after this point
             // would replay them, so overflow recovery is only safe while nothing
@@ -433,6 +487,7 @@ impl Agent {
                             registry,
                             &instructions,
                             offered_tools(registry, roles),
+                            roles,
                         );
                         streamed = binding
                             .client
@@ -578,6 +633,13 @@ impl Agent {
                 } else {
                     outcome.output
                 };
+                // The registry clamps file and command output on its way out.
+                // A subagent's answer, a research digest, and an advisor's
+                // reply are produced here instead, and every later request in
+                // the session pays for them again.
+                if matches!(view.name.as_str(), "task" | "research" | "delegate" | CONSULT) {
+                    body = clamp_produced_here(body, limits.max_tool_output_bytes);
+                }
                 if let Some(path) = instructions::touched_path(&view.name, &view.raw_input) {
                     let found = instructions.discover(registry.workspace(), path);
                     if !found.is_empty() {
@@ -742,7 +804,8 @@ impl Agent {
         })
     }
 
-    /// Builds the request sent to the model.
+    /// Builds the request sent to the model. The session's reasoning level is
+    /// sent only when the endpoint advertises levels.
     fn build_request(
         &self,
         binding: &ModelBinding,
@@ -750,13 +813,21 @@ impl Agent {
         registry: &ToolRegistry,
         instructions: &ProjectInstructions,
         tools: Vec<crate::llm::ToolDefinition>,
+        roles: &Roles,
     ) -> ChatRequest {
+        // The advertised default is the first level, so a session that has not
+        // picked one sends exactly what the selector shows.
+        let reasoning_effort = roles
+            .reasoning_effort
+            .as_deref()
+            .filter(|level| binding.llm.reasoning_levels.iter().any(|l| l == level))
+            .or_else(|| binding.llm.reasoning_levels.first().map(String::as_str));
         ChatRequest {
             model: binding.model.clone(),
             messages: assemble(state, registry, instructions),
             tools,
             stream: true,
-            reasoning_effort: None,
+            reasoning_effort: reasoning_effort.map(str::to_string),
             temperature: binding.llm.temperature,
             token_limit: binding
                 .llm
@@ -1023,8 +1094,29 @@ async fn run_branch(
     Ok(result.text)
 }
 
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
+/// Clamps a result the agent produced itself.
+///
+/// [`ToolOutcome::clamp`] covers everything the registry runs. These results —
+/// a subagent's answer, a research digest, an advisor's reply — are generated
+/// in the loop instead, so nothing has bounded them before they enter history
+/// and get re-sent on every later request. Unlike a file there is nothing to
+/// page through, so the marker says the middle was dropped rather than pointing
+/// at `offset` and `limit`.
+fn clamp_produced_here(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let head_end = crate::tools::floor_boundary(&text, max_bytes * 3 / 4);
+    let tail_start = crate::tools::ceil_boundary(&text, text.len() - max_bytes / 4);
+    format!(
+        "{}\n… [{} bytes omitted from the middle of this result] …\n{}",
+        &text[..head_end],
+        tail_start - head_end,
+        &text[tail_start..]
+    )
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {    if text.len() <= limit {
         return text.to_string();
     }
     let mut end = limit;
@@ -1136,6 +1228,21 @@ mod tests {
         let view = describe_call(&call);
         assert_eq!(view.category, ToolCategory::Other);
         assert_eq!(view.title, "Delegate subtask");
+    }
+
+    #[test]
+    fn a_long_answer_produced_here_is_clamped_but_keeps_both_ends() {
+        // A subagent answer or a research digest enters history at whatever
+        // size it has, and every later request pays for it again.
+        let short = "the answer".to_string();
+        assert_eq!(clamp_produced_here(short.clone(), 100), short);
+
+        let body = format!("INTRO{}OUTRO", "x".repeat(4000));
+        let clamped = clamp_produced_here(body.clone(), 400);
+        assert!(clamped.len() < 600, "{}", clamped.len());
+        assert!(clamped.starts_with("INTRO"));
+        assert!(clamped.ends_with("OUTRO"));
+        assert!(clamped.contains("bytes omitted from the middle"), "{clamped}");
     }
 
     #[test]

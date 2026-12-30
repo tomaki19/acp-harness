@@ -29,8 +29,8 @@ below.
 | ACP method | Kind | Behaviour |
 |---|---|---|
 | `initialize` | request | Replies with the protocol version, `agent_info`, `prompt_capabilities`, and `load_session(persist)` |
-| `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token. The response carries `config_options` with a `model` select listing every detected model |
-| `session/set_config_option` | request | Switches the session's model (`config_id == "model"`, a `backend/model` value id). Unknown ids are warned and ignored; the response and a `ConfigOptionUpdate` notification echo the full option with the new current value |
+| `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token. The response carries `config_options`: a `model` select listing every detected model, and a `thought_level` select when the selected model's endpoint configures `reasoning_levels` |
+| `session/set_config_option` | request | Switches the session's model (`config_id == "model"`, a `backend/model` value id) or thinking level (`config_id == "thought_level"`, one of the endpoint's `reasoning_levels`). Unknown ids are warned and ignored; the response and a `ConfigOptionUpdate` notification echo the full options with the new current values |
 | `session/load` | request | Restores a persisted transcript and **replays it** to the client as notifications |
 | `session/prompt` | request | `spawn`s the turn and returns immediately, running on the session's selected model |
 | `session/cancel` | notification | Cancels the session's cancellation token |
@@ -47,6 +47,8 @@ Session {
     cancel: StdMutex<CancellationToken>,   // replaced with a fresh token per turn
     always_allowed: Arc<StdMutex<HashSet<_>>>,  // remembered "always allow" choices
     selected_model: Arc<StdMutex<String>>,      // `backend/model`, shared with handlers
+    reasoning_effort: Arc<StdMutex<Option<String>>>, // chosen `thought_level`, own lock so a
+                                                // level change never waits on a running turn
 }
 ```
 

@@ -118,6 +118,13 @@ last line and a head-only clamp turns a fixable failure into a mystery. Document
 file contents, and search hits are head-first, because the content is at the top
 and a footer is not worth the budget; they end with a note on how to page.
 
+**Every result that enters history is bounded.** `ToolOutcome::clamp` covers what
+the registry runs, but `task`, `research`, `delegate`, and `consult` produce their
+answers in the agent loop and used to enter history at whatever size they had —
+a subagent's essay or a research digest was then re-sent on every request for the
+rest of the session. `clamp_produced_here` closes that hole with the same budget
+and a marker that does not promise a paging affordance the result lacks.
+
 # Context
 
 **A compaction split never lands inside a tool exchange.** An assistant message
@@ -151,6 +158,10 @@ Two rules keep that estimate honest:
   system prompt, which the caller already charges for as `fixed_overhead`.
 - **A rate limit is not an overflow.** Its wording mentions tokens too, and
   compacting to fix one throws context away for nothing.
+- **Reasoning traces are trimmed before the estimate, not after.** Every request
+  re-sends the whole message list, so only the newest
+  `limits.keep_reasoning_messages` traces stay; dropping them later would let
+  compaction fire early on tokens the endpoint never sees.
 
 # The transcript must stay well-formed
 
@@ -158,6 +169,11 @@ Two rules keep that estimate honest:
 a batch — on cancellation, for instance — must synthesise results for the calls
 that never ran. A strict endpoint rejects every later request in the session
 otherwise, and the failure appears long after its cause.
+
+**A batch of calls costs one iteration.** The budget counts model calls, so
+everything in one assistant message runs before the next request. Batching is
+therefore the only way a long turn stays inside `max_iterations`, which is why
+the system prompt asks for it.
 
 **A retry must never replay emitted output.** Once any delta reached the client,
 the turn cannot be restarted without duplicating it, so overflow recovery only

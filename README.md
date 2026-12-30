@@ -43,6 +43,10 @@ For endpoints whose models are picky about request fields:
 max_tokens_field = "max_completion_tokens"
 echo_reasoning = false         # do not replay reasoning into history
 report_usage = false           # do not ask for token counts (`stream_options`)
+# Reasoning levels the endpoint accepts, offered to the client as a thinking
+# selector (Paseo shows it next to the model) and sent as `reasoning_effort`.
+# The first entry is the default. Leave it out for models that cannot think.
+reasoning_levels = ["low", "medium", "high"]
 ```
 
 Configuration lives in `$XDG_CONFIG_HOME/acp-harness/config.toml`. Run

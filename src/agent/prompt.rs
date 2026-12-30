@@ -41,8 +41,16 @@ pub fn system_prompt(parts: PromptParts<'_>) -> String {
            instead of describing what you would do.\n\
          - Verify. A claim about the code or the environment is only true once a tool has \
            confirmed it. Never report a result you did not observe.\n\
-         - Keep steps small. One focused tool call is easier to correct than a large speculative \
-           edit.\n\
+         - Batch independent steps. Calls that do not need each other's result belong in one \
+           response: several read_file or search_files calls at once, or one run_command that \
+           chains what you would otherwise run separately (`cargo test && cargo clippy`). Four \
+           calls in one response cost the turn one iteration, exactly as one call does, so a \
+           step-at-a-time run exhausts its budget on work that would have fit.\n\
+         - Keep dependent steps apart. A call whose arguments you only learn from an earlier \
+           call goes in the next response, and a second edit to the same file goes after the \
+           first.\n\
+         - Keep each call specific. One focused call is easier to correct than a large \
+           speculative edit.\n\
          - Read before you write. Inspect a file before editing it, and prefer edit_file over \
            rewriting a whole file.\n\
          - When a command fails, read the error and change approach. Repeating an identical \
@@ -119,6 +127,18 @@ mod tests {
         assert!(prompt.contains("## How to work"));
         assert!(!prompt.contains("## Current working notes"));
         assert!(!prompt.contains("## Summary of earlier conversation"));
+    }
+
+    #[test]
+    fn states_the_batching_contract() {
+        let prompt = system_prompt(parts(None, None));
+        // Batching is the only thing standing between a long task and its
+        // iteration budget, so the contract has to ask for it by name.
+        assert!(prompt.contains("Batch independent steps"));
+        assert!(prompt.contains("one iteration"));
+        assert!(prompt.contains("Keep dependent steps apart"));
+        // The rule this replaced told the model to serialise everything.
+        assert!(!prompt.contains("Keep steps small"));
     }
 
     #[test]

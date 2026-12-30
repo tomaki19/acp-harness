@@ -60,6 +60,30 @@ impl ConversationState {
     }
 }
 
+/// Drops reasoning traces that the model no longer works from.
+///
+/// A trace earns its tokens while the agent is still acting on it — the message
+/// the model continues from after a tool result. Every earlier one is re-sent on
+/// every request and can cost as much as the answers it led to, and thinking
+/// models emit long ones. `keep` counts assistant messages, not turns: `0`
+/// leaves no trace in history at all, which is what an endpoint that rejects
+/// `reasoning_content` needs.
+///
+/// `[llm].echo_reasoning` decides whether traces are stored in the first place;
+/// this only decides how long they survive.
+pub fn trim_reasoning(state: &mut ConversationState, keep: usize) {
+    let mut kept = 0usize;
+    for message in state.messages.iter_mut().rev() {
+        if message.reasoning_content.is_none() {
+            continue;
+        }
+        kept += 1;
+        if kept > keep {
+            message.reasoning_content = None;
+        }
+    }
+}
+
 /// Outcome of a compaction attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compaction {
@@ -456,6 +480,68 @@ mod tests {
         let with = state.estimated_tokens(1000);
 
         assert_eq!(without, with, "notes and summary must be counted once, in the overhead");
+    }
+
+    #[test]
+    fn only_the_newest_reasoning_traces_are_kept() {
+        let traced = |text: &str, trace: &str| Message {
+            reasoning_content: Some(trace.to_string()),
+            ..Message::assistant(text)
+        };
+        let build = || {
+            let mut state = ConversationState::new();
+            state.push(Message::user("go"));
+            state.push(traced("first", "t1"));
+            state.push(Message::tool_result("c1", "out"));
+            state.push(traced("second", "t2"));
+            state.push(Message::tool_result("c2", "out"));
+            state.push(traced("third", "t3"));
+            state
+        };
+        let traces = |state: &ConversationState| {
+            state
+                .messages
+                .iter()
+                .filter_map(|message| message.reasoning_content.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // The default keeps the trace of the message the model continues from.
+        let mut state = build();
+        trim_reasoning(&mut state, 1);
+        assert_eq!(traces(&state), vec!["t3"]);
+
+        // A deeper history is a knob, not a fixed rule.
+        let mut state = build();
+        trim_reasoning(&mut state, 2);
+        assert_eq!(traces(&state), vec!["t2", "t3"]);
+
+        // 0 is for endpoints that reject reasoning_content in the request.
+        let mut state = build();
+        trim_reasoning(&mut state, 0);
+        assert!(traces(&state).is_empty());
+    }
+
+    #[test]
+    fn trimming_reasoning_shrinks_the_estimate() {
+        // The estimate has to follow the trim, or compaction fires on tokens
+        // the endpoint never sees.
+        let mut state = ConversationState::new();
+        state.push(Message::user("go"));
+        state.push(Message {
+            reasoning_content: Some("a".repeat(4000)),
+            ..Message::assistant("one")
+        });
+        state.push(Message::tool_result("c1", "out"));
+        state.push(Message {
+            reasoning_content: Some("b".repeat(4000)),
+            ..Message::assistant("two")
+        });
+
+        let before = state.estimated_tokens(0);
+        trim_reasoning(&mut state, 1);
+        let after = state.estimated_tokens(0);
+        assert_eq!(before - after, 1000, "4000 chars of trace is about 1000 tokens");
     }
 
     #[tokio::test]

@@ -21,6 +21,10 @@ pub struct Roles {
     pub subagent: ModelBinding,
     /// The driver's context window, in tokens.
     pub context_budget: usize,
+    /// The level the client selected for this session. `None` means the
+    /// endpoint's default, which is the first advertised level. Sent only when
+    /// the endpoint of the role making the request advertises levels.
+    pub reasoning_effort: Option<String>,
     pub decisions: Option<DecisionRoles>,
     pub advisor: Option<AdvisorRole>,
 }
@@ -73,6 +77,7 @@ impl Roles {
             summariser: binding.clone(),
             subagent: binding,
             context_budget,
+            reasoning_effort: None,
             decisions: None,
             advisor: None,
         }
@@ -94,7 +99,11 @@ impl Roles {
     /// The roles of a subagent: one model, no decisions, and no advisor, so
     /// parallel work cannot multiply the calls to it.
     pub fn for_subagent(&self, context_budget: usize) -> Self {
-        Self::single(self.subagent.clone(), context_budget)
+        // Subagents inherit the session's reasoning level: the user picked it
+        // for this conversation, not just for the driver's turns.
+        let mut roles = Self::single(self.subagent.clone(), context_budget);
+        roles.reasoning_effort = self.reasoning_effort.clone();
+        roles
     }
 
     /// Resolves a definition. `None` when one of its models cannot be used.
@@ -112,13 +121,15 @@ impl Roles {
             }
             None => None,
         };
+        let driver = bind(&definition.driver)?;
         Some(Self {
-            driver: bind(&definition.driver)?,
             summariser: or_driver(&definition.summariser)?,
             subagent: or_driver(&definition.subagent)?,
             context_budget: definition.context_budget.unwrap_or(config.limits.context_budget),
+            reasoning_effort: None,
             decisions,
             advisor,
+            driver,
         })
     }
 }

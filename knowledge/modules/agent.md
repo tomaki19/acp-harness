@@ -64,6 +64,18 @@ built once per process:
 inside), so research branches and subagents take owned copies instead of
 borrowing the orchestrator.
 
+## Thinking level
+
+`[llm].reasoning_levels` (or a backend's own, inherited like the other
+request-shape keys) lists what an endpoint accepts as `reasoning_effort`, e.g.
+`["low", "medium", "high"]`. When the list is non-empty, the ACP layer offers
+a `thought_level` config option — the category Paseo renders as its thinking
+picker — with the first level as the default. The client's choice is held per
+session in its own lock, threaded through `run_turn` into `Roles`, and sent on
+every request of the driver and its subagents. Decision models keep their own
+`reasoning_effort` (`"none"` by default): they must answer in one word, not
+think. An empty list means no selector and no field, exactly as before.
+
 # Virtual models
 
 `Agent::roles(selection)` turns a selection into `Roles`: driver, summariser,
@@ -139,6 +151,39 @@ Per iteration, up to `limits.max_iterations` (default 80):
 Finish reasons are handled before tool calls: `length` returns `MaxTokens` and
 `content_filter` returns `Refusal`, both after pushing the partial assistant
 message so the transcript matches what the user saw.
+
+## Batching
+
+A batch is one iteration. The loop counts model calls, not tool calls, so the
+calls of one assistant message are dispatched in arrival order and answered
+before the next request, and all of them together cost one step of
+`max_iterations`. Execution is sequential — the batch is a budget unit, not a
+concurrency unit.
+
+That is why `agent/prompt.rs` asks the model to batch independent steps instead
+of keeping each call alone: a turn that serialises its reads and its checks runs
+out of budget on work that would have fit. The shape is held in place by
+`a_batch_of_calls_costs_one_iteration_and_keeps_their_order` in
+`tests/acp_integration.rs`.
+
+## Per-request cost
+
+Everything in the message list is re-sent on every request, so two things are
+kept small on purpose:
+
+- **Reasoning traces.** `context::trim_reasoning` runs at the top of each
+  iteration and keeps the trace of the last `limits.keep_reasoning_messages`
+  (default 1) assistant messages. A thinking model's chain can cost as much as
+  the answer it led to, and an old one is dead weight: the model continues from
+  the newest message, not from what it thought five calls ago. `0` drops every
+  trace, for endpoints that reject `reasoning_content` in the request.
+  `[llm].echo_reasoning` still decides whether traces are stored at all.
+- **Results the agent produces itself.** [`ToolOutcome::clamp`] covers what the
+  registry runs (files, commands, fetches). `task`, `research`, `delegate`, and
+  `consult` bypass it, so the loop clamps their output to
+  `limits.max_tool_output_bytes` in `clamp_produced_here` — head and tail kept,
+  middle dropped. Without it a subagent's answer or a research digest entered
+  history at any size and was re-sent for the rest of the session.
 
 # Compaction
 

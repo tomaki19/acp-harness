@@ -50,6 +50,9 @@ pub struct BackendConfig {
     pub max_tokens: Option<u32>,
     pub max_tokens_field: Option<String>,
     pub echo_reasoning: Option<bool>,
+    /// Reasoning levels this endpoint accepts; inherits `[llm]` when unset.
+    #[serde(default)]
+    pub reasoning_levels: Option<Vec<String>>,
     #[serde(default)]
     pub report_usage: Option<bool>,
 }
@@ -68,6 +71,10 @@ impl BackendConfig {
                 .clone()
                 .unwrap_or_else(|| fallback.max_tokens_field.clone()),
             echo_reasoning: self.echo_reasoning.unwrap_or(fallback.echo_reasoning),
+            reasoning_levels: self
+                .reasoning_levels
+                .clone()
+                .unwrap_or_else(|| fallback.reasoning_levels.clone()),
             report_usage: self.report_usage.unwrap_or(fallback.report_usage),
             // Timeouts, retries, and headers are endpoint plumbing: inherit.
             ..fallback.clone()
@@ -183,6 +190,12 @@ pub struct LlmConfig {
     /// Whether to send `reasoning_content` back in history. Some endpoints
     /// reject an assistant message that carries it.
     pub echo_reasoning: bool,
+    /// The reasoning levels this endpoint's models accept, as `reasoning_effort`
+    /// values, e.g. `["none", "low", "medium", "high"]`. Advertised to ACP
+    /// clients as a `thought_level` config option; the selected level is sent
+    /// as `reasoning_effort` on every request. Empty means the harness offers
+    /// no level selector. The first entry is the default.
+    pub reasoning_levels: Vec<String>,
     /// Ask for token counts with every streamed answer (`stream_options`).
     /// Turn it off for an endpoint that refuses the field.
     pub report_usage: bool,
@@ -212,6 +225,7 @@ impl Default for LlmConfig {
             max_tokens: None,
             max_tokens_field: "max_tokens".into(),
             echo_reasoning: true,
+            reasoning_levels: Vec::new(),
             report_usage: true,
             request_timeout_secs: 3600,
             read_timeout_secs: 120,
@@ -227,6 +241,11 @@ impl Default for LlmConfig {
 pub struct Limits {
     /// Maximum tool-calling iterations in a single prompt turn.
     pub max_iterations: usize,
+    /// Assistant messages whose reasoning trace stays in history. Older traces
+    /// are dropped: they are re-sent on every request and cost as much as the
+    /// answers they led to. 0 keeps none, for endpoints that reject
+    /// `reasoning_content`.
+    pub keep_reasoning_messages: usize,
     /// Total context window of the model, in tokens.
     pub context_budget: usize,
     /// Compact once estimated usage exceeds this fraction of `context_budget`.
@@ -245,6 +264,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_iterations: 80,
+            keep_reasoning_messages: 1,
             context_budget: 131_072,
             compact_threshold: 0.65,
             keep_recent_messages: 10,
