@@ -134,6 +134,65 @@ workspace_dirs = []                       # only your own skills
 # enabled = false
 ```
 
+### Virtual models
+
+Optional. A virtual model combines several models, from any configured backend,
+and is offered to the client like any other: one entry named `virtual/<name>`.
+Cheap models do the work and an expensive one is asked only when that seems
+needed. Without this section nothing changes: one model does everything.
+
+```toml
+[[backends]]
+name = "remote"
+base_url = "https://api.example.com/v1"
+api_key = "sk-..."
+
+[[virtual_models]]
+name = "local-first"
+driver = "default/a-local-model"        # calls the tools, writes the answer
+subagent = "default/a-small-model"      # runs `task` and `research`
+summariser = "default/a-small-model"    # compacts the context
+context_budget = 131072                 # the driver's window, if it differs
+
+[virtual_models.decisions]              # judge whether help is needed
+model = "default/a-small-model"
+
+[virtual_models.advisor]                # gives advice only
+model = "remote/a-large-model"
+```
+
+Only `driver` is required, and `subagent` and `summariser` fall back to it. The
+advisor is asked when
+
+- the driver calls the `consult` tool, which it only has with an advisor,
+- three tool calls in a row fail, or the same call returns the same result three
+  times in one turn,
+- a decision model judges a new request to be hard, or, after every ten steps,
+  judges the work to be stuck.
+
+**Cost.** At most 3 calls per turn and 20 per session
+(`max_calls_per_turn`, `max_calls_per_session`); the session's count survives a
+restart. Subagents cannot ask. Every call is shown as a tool call with the
+model, the reason, and the tokens used.
+
+**What is sent.** The advisor gets no tools and not the conversation, but a brief
+of at most 6000 estimated tokens (`max_context_tokens`): the question, your
+request, the notes, and the latest steps. That can include file contents and
+command output, and no permission is asked for it, so configure an advisor only
+where your code may go to that endpoint.
+
+**Decisions only steer who is asked.** They cannot affect approvals or the
+sandbox. An unclear answer, or none within `timeout_secs` (10), means the work
+stays with the driver. After three of those in a row, decisions are off for the
+session. Requests carry `reasoning_effort = "none"`, because a model that thinks
+first is too slow for a one-word answer; set it to `""` if the endpoint refuses
+the field. Prefer a small model that stays loaded next to the driver, and compare
+candidates on 40 built-in examples first:
+
+```sh
+acp-harness --check-decisions default/a-small-model --check-decisions default/another
+```
+
 ### Persistence (continual harness)
 
 Sessions survive process exit. Transcripts are written after every turn to
@@ -207,6 +266,7 @@ systems fall into.
 | `skill` | load a skill's instructions or a bundled file |
 | `task` | delegate to a fresh copy of this loop |
 | `delegate` | hand work to a different ACP agent |
+| `consult` | ask the advisor of a virtual model |
 | `research` | parallel fan-out over several questions |
 
 ## Safety model

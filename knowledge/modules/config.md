@@ -6,7 +6,7 @@ resource: src/config.rs
 tags: [config, module, defaults]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # Loading
@@ -57,6 +57,29 @@ always come from `[llm]`. `[llm]` itself is always the backend named `default`.
 
 A backend that cannot be reached at startup is skipped with a warning; the
 harness still starts with the models it could detect.
+
+# `[[virtual_models]]`
+
+Optional, empty by default. Models are named by `backend/model` ids. See
+[agent](/modules/agent.md#virtual-models).
+
+| Key | Default | Why |
+|---|---|---|
+| `name` | *(required)* | Listed as `virtual/<name>`; `virtual` is therefore not a backend name |
+| `driver` | *(required)* | Calls the tools and answers |
+| `subagent`, `summariser` | the driver | Work a smaller model can do |
+| `context_budget` | `limits.context_budget` | The driver's window may differ |
+| `decisions.model` | *(required in the table)* | Used for each question without its own model |
+| `decisions.difficulty`, `decisions.stuck` | `decisions.model` | A specialist per question |
+| `decisions.timeout_secs` | 10 | A slower answer is ignored |
+| `decisions.reasoning_effort` | `none` | Thinking is too slow here; `""` omits the field |
+| `advisor.model` | *(required in the table)* | Gives advice, has no tools |
+| `advisor.max_calls_per_turn` | 3 | |
+| `advisor.max_calls_per_session` | 20 | Survives a restart |
+| `advisor.max_context_tokens` | 6000 | Size of the brief, by the harness's estimate |
+
+An empty `api_key` on a backend sends no key; an unset one inherits the key of
+`[llm]`, with a warning when the host differs.
 
 # `limits`
 

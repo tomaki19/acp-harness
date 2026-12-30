@@ -6,7 +6,7 @@ resource: src/tools/
 tags: [tools, module, safety]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # Files
@@ -35,6 +35,10 @@ generated:
 | `task` | subagent, handled by the agent | no |
 | `delegate` | ACP peer, handled by the agent | no |
 | `research` | parallel fan-out, handled by the agent | no |
+| `consult` | asks the advisor of a virtual model; added by the agent only when there is one | no |
+
+`ToolOutcome::rejected` marks a refusal by the user, which is an error for the model
+but not a failure for stuck detection.
 
 `execute` returns `unknown tool` for anything else, and the four agent-handled
 tools refuse to run through the registry so they cannot be called twice.

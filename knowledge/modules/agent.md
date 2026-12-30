@@ -6,7 +6,7 @@ resource: src/agent/
 tags: [agent, loop, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # Files
@@ -18,6 +18,9 @@ generated:
 | `agent/instructions.rs` | `ProjectInstructions` — `AGENTS.md` loading, root and nested |
 | `agent/skills.rs` | `SkillCatalog` — skill discovery and the `skill` tool |
 | `agent/models.rs` | `ModelCatalog` — detection of every model the configured backends serve |
+| `agent/roles.rs` | `Roles` — which model does what in a turn |
+| `agent/decide.rs` | Decisions by small models, and the check that measures them |
+| `agent/advise.rs` | The `consult` tool, the brief, `StuckDetector` |
 | `agent/prompt.rs` | The system prompt, assembled per turn |
 | `agent/session.rs` | `SessionStore` — on-disk transcripts |
 
@@ -61,6 +64,35 @@ built once per process:
 inside), so research branches and subagents take owned copies instead of
 borrowing the orchestrator.
 
+# Virtual models
+
+`Agent::roles(selection)` turns a selection into `Roles`: driver, summariser,
+subagent, and optionally decision models and an advisor. A normal model gives
+`Roles::single`, where one model has every role and requests are unchanged.
+`virtual/<name>` resolves a `[[virtual_models]]` entry; one with an unusable model
+is left out of the catalog. `Roles::for_subagent` drops decisions and advisor, so
+parallel work cannot multiply remote calls.
+
+**Advice** (`advise.rs`). `consult` is offered only with an advisor. The harness
+also fetches advice itself, through `advise::fetch`, which adds a `consult` call
+and its result as if the driver had asked. This happens before the first step or
+after a whole batch, never between results. Its ids are nine letters and digits,
+the only form some endpoints accept. `brief` limits what is sent and favours the
+newest steps. Calls count when sent, in `ConversationState::advice_calls`, which is
+persisted. Any failure is a tool error, and the turn goes on.
+
+**Triggers.** `StuckDetector` needs no model: three failures in a row, or the same
+call with the *same result* three times. A refusal by the user is not a failure.
+`decide::needs_help` asks for the difficulty once per prompt, and for progress
+after every tenth iteration. It is not asked once a limit rules out advice.
+
+**Decisions** (`decide.rs`). Two allowed answers, the local one first. Anything else
+is a failure and stays local; three in a row switch decisions off until the
+process restarts (`decision_failures` is not stored). `reasoning_effort = "none"`
+matters: a local model at 7 tokens/s thought for 45 s before its one-word answer.
+The question is repeated after the quoted situation, because small models otherwise
+follow the request they should judge ("answer in three sentences").
+
 # Project instructions
 
 `ProjectInstructions::load` runs at the start of `drive_inner`, not in
@@ -89,6 +121,7 @@ reader handles top-level strings only; it is not a YAML parser.
 
 Per iteration, up to `limits.max_iterations` (default 80):
 
+0. Before the first iteration only: the difficulty decision, if configured.
 1. `context::maybe_compact` — summarise old messages if over budget.
 2. `build_request` — system prompt (with notes and summary) plus history, plus
    tool definitions.
@@ -98,6 +131,7 @@ Per iteration, up to `limits.max_iterations` (default 80):
    `role: "tool"` messages; loop again. A call that never runs — because the turn
    was cancelled mid-batch — gets a synthetic result, so the transcript stays
    well-formed.
+   After the batch, fetch advice if the turn looks stuck.
 5. Otherwise return with the stop reason.
 
 Finish reasons are handled before tool calls: `length` returns `MaxTokens` and
@@ -143,7 +177,7 @@ client, replaying the turn would duplicate it.
 
 # Tool dispatch
 
-`update_notes`, `delegate`, `research`, and `task` are handled inside the agent
+`update_notes`, `delegate`, `research`, `task`, and `consult` are handled inside the agent
 because they need conversation state or the registry. Everything else goes to
 `ToolRegistry::execute`.
 
@@ -197,7 +231,7 @@ two branches reaching one conclusion do not read as two findings.
 # session.rs
 
 `SessionStore` writes `SessionRecord` + `PersistedState` (messages, summary,
-notes, turns, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
+notes, turns, advice calls, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
 best-effort (a warning, not a failure), `load` returns the state plus cwd and
 message count, and `list` powers session discovery. Gated by
 `session.persist` (default true); `initialize` advertises `load_session` with the

@@ -5,7 +5,7 @@ description: Branch, commit, test status, and what remains open, as of the last 
 tags: [status, handover]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # Where the work stands
@@ -13,9 +13,9 @@ generated:
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest feature commit | `fceb946` — "Support AGENTS.md project instructions and agent skills" |
-| Before that | `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 133 unit + 9 integration, 0 failing |
+| Latest feature | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
+| Before that | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
+| Tests | 148 unit + 23 integration, 0 failing |
 | Clippy | three pre-existing warnings (8-arg `execute_call`, complex `Pin` type, field reassignment in `llm/client.rs`) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
@@ -25,6 +25,11 @@ review findings — 18 of them — were all addressed in `e823033` and `ea751cc`
 Model detection across backends, advertised to clients as a session config
 option, is `ad8964b`; see [agent module](/modules/agent.md#model-selection) and
 [config module](/modules/config.md#backends).
+Virtual models assign roles to several models; see
+[agent module](/modules/agent.md#virtual-models). Measured on 2026-12-30 with
+`--check-decisions`, 20 examples per question: `qwen3.5-4b-FLM` 19 and 20 correct,
+median 1 s; `granite-4.2-8b` 18 and 20, median 0.2 s. The examples are clear-cut, so
+real use will score lower.
 `AGENTS.md` files and agent skills are supported since `fceb946`; see
 [agent module](/modules/agent.md#project-instructions).
 
@@ -61,9 +66,8 @@ The harness is installed for the user and configured in two profiles:
 | Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
 | Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
 
-The Mistral profile's `api_key` is a `REPLACE_WITH_YOUR_MISTRAL_API_KEY`
-placeholder; the user supplies the real key. Until then every request to
-Mistral will be refused. Use the profile with
+The Mistral profile no longer holds the placeholder key; whether its key works has
+not been tested. Use the profile with
 `acp-harness --config ~/.config/acp-harness/config-mistral.toml` or the
 `HARNESS_CONFIG` variable.
 
@@ -94,7 +98,7 @@ duplicate branch answers. The honest limits that remain:
   and the reason the SSRF guard and workspace roots carry weight.
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is nine scenarios**, not exhaustive: no two concurrent
+- **Integration coverage is 23 scenarios**, not exhaustive: no two concurrent
   sessions yet, and no image or audio prompt path. Extending
   `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 

@@ -2,6 +2,11 @@
 
 ## 2026-12-30
 
+* **Create**: Added virtual models (`agent/roles.rs`, `agent/decide.rs`,
+  `agent/advise.rs`, `--check-decisions`). Documented in
+  [agent](/modules/agent.md#virtual-models), [config](/modules/config.md),
+  [tools](/modules/tools.md), [architecture](/architecture.md),
+  [invariants](/invariants.md) and [state](/state.md).
 * **Create**: Added `AGENTS.md` support (`agent/instructions.rs`) and agent
   skills (`agent/skills.rs`, the `skill` tool). Documented in
   [agent](/modules/agent.md#project-instructions), [tools](/modules/tools.md),

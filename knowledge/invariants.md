@@ -5,7 +5,7 @@ description: Constraints that must hold. Each one exists because breaking it pro
 tags: [invariants, safety, must-read]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # Why this file exists
@@ -71,6 +71,19 @@ approval, containment, or sandbox decision may read `AGENTS.md` or a skill.
   `Workspace` rooted at the skill's folder and refuses if that folder no longer
   resolves to itself, since it may have been swapped for a link.
 - User skills win name clashes, so a repository cannot replace one.
+
+# Virtual models
+
+- **Without `[[virtual_models]]` the requests do not change.** Pinned by
+  `requests_are_unchanged_without_virtual_models`.
+- **A decision never reaches approval, containment, or the sandbox.** It only
+  chooses whether the advisor is asked.
+- **No decision means local.** An unclear, slow, or failed answer must never cost a
+  remote call.
+- **No call to the advisor without a visible tool call** that names the model and
+  the reason. Limits are checked in `consult` itself, whoever asks.
+- **Advice is added after a whole batch of results**, or the transcript is no
+  longer well-formed.
 
 # Approval
 

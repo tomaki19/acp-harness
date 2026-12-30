@@ -5,7 +5,7 @@ description: How a prompt travels from an ACP client through the agent loop, the
 tags: [architecture, flow, acp]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T12:59:49Z
+  at: 2026-12-30T13:35:55Z
 ---
 
 # The layer stack
@@ -13,7 +13,7 @@ generated:
 | Layer | File | Knows about ACP? | Knows about HTTP? |
 |---|---|---|---|
 | `acp` | `src/acp/mod.rs` | yes | no |
-| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs` | no | no |
+| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs`, `roles.rs`, `decide.rs`, `advise.rs` | no | no |
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `browser.rs` | no | only in `fetch_url` |
 | `policy` | `src/policy.rs` | no | no |
@@ -30,6 +30,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
 3  acp: connection.spawn(turn)            → handler returns immediately
 4  agent: run_turn(cwd, text, cancel, sink, approver)
      load AGENTS.md files              → part of the system prompt
+     difficulty decision → advice     → virtual models only
 5     loop up to limits.max_iterations:
        a context::maybe_compact(...)      → summarise old messages if over budget
        b build_request(state, tools)      → ChatRequest
@@ -42,6 +43,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
              perform the operation
            push results as role=tool messages
            a path in a new directory    → load its AGENTS.md, if any
+           stuck?                       → advice, virtual models only
        f else: return StopReason::EndTurn
 6  acp: session/prompt response {stopReason}
 7  agent/session.rs: persist the transcript (the continual-harness shape)
