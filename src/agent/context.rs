@@ -25,6 +25,11 @@ pub struct ConversationState {
     /// Subdirectories whose project instructions are in force, so they still
     /// apply on later turns and after compaction.
     pub instruction_dirs: Vec<std::path::PathBuf>,
+    /// Calls made to the advisor of a virtual model, for its session limit.
+    pub advice_calls: usize,
+    /// Decisions in a row that gave no usable answer. Not stored on disk: a
+    /// restart is a good moment to try again.
+    pub decision_failures: usize,
     /// Number of prompt turns served, for diagnostics.
     pub turns: usize,
 }

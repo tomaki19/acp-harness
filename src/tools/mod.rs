@@ -25,15 +25,21 @@ use crate::policy::{Action, Workspace, command_allowlisted, needs_approval};
 pub struct ToolOutcome {
     pub output: String,
     pub is_error: bool,
+    /// The user refused the call. Also an error, but not a failure of the tool.
+    pub rejected: bool,
 }
 
 impl ToolOutcome {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { output: output.into(), is_error: false }
+        Self { output: output.into(), is_error: false, rejected: false }
     }
 
     pub fn err(output: impl Into<String>) -> Self {
-        Self { output: output.into(), is_error: true }
+        Self { output: output.into(), is_error: true, rejected: false }
+    }
+
+    pub fn rejected(reason: impl std::fmt::Display) -> Self {
+        Self { rejected: true, ..Self::err(format!("rejected by user: {reason}")) }
     }
 
     /// Clamps output so one chatty call cannot blow the context window.
@@ -416,7 +422,7 @@ impl ToolRegistry {
                 .gate(action, tool_call_id, summary, args.clone(), true)
                 .await
             {
-                return ToolOutcome::err(format!("rejected by user: {reason}"));
+                return ToolOutcome::rejected(reason);
             }
         }
 
@@ -497,7 +503,7 @@ impl ToolRegistry {
             )
             .await
         {
-            return ToolOutcome::err(format!("rejected by user: {reason}"));
+            return ToolOutcome::rejected(reason);
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -562,7 +568,7 @@ impl ToolRegistry {
             )
             .await
         {
-            return ToolOutcome::err(format!("rejected by user: {reason}"));
+            return ToolOutcome::rejected(reason);
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -628,7 +634,7 @@ impl ToolRegistry {
             )
             .await
         {
-            return ToolOutcome::err(format!("rejected by user: {reason}"));
+            return ToolOutcome::rejected(reason);
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -687,7 +693,7 @@ impl ToolRegistry {
             )
             .await
         {
-            return ToolOutcome::err(format!("rejected by user: {reason}"));
+            return ToolOutcome::rejected(reason);
         }
 
         shell::run_command(
@@ -712,7 +718,7 @@ pub(crate) fn floor_boundary(text: &str, limit: usize) -> usize {
 }
 
 /// Smallest index >= `start` on a char boundary.
-fn ceil_boundary(text: &str, start: usize) -> usize {
+pub(crate) fn ceil_boundary(text: &str, start: usize) -> usize {
     let mut index = start.min(text.len());
     while index < text.len() && !text.is_char_boundary(index) {
         index += 1;

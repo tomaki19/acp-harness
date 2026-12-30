@@ -545,3 +545,139 @@ fn requests_are_unchanged_without_virtual_models() {
         assert!(tools.iter().all(|tool| tool["function"]["name"] != "consult"));
     }
 }
+
+/// The lines that give the virtual model `v` an advisor.
+const ADVISOR: &str = "[virtual_models.advisor]\nmodel = \"remote/big-model\"\n";
+
+/// Whether this request offers the `consult` tool.
+fn offers_consult(body: &serde_json::Value) -> bool {
+    let tools = body["tools"].as_array();
+    tools.is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "consult"))
+}
+
+/// The content of the last message of a request.
+fn last_message(body: &serde_json::Value) -> String {
+    let messages = body["messages"].as_array().expect("messages");
+    messages.last().expect("a message")["content"].as_str().unwrap_or_default().to_string()
+}
+
+/// Starts a session on the virtual model `v`.
+fn start_virtual(local: &MockOpenAi, workspace: &std::path::Path, config: &str) -> (Harness, String) {
+    let mut harness = Harness::spawn(local, workspace, config);
+    let session = harness.start_session(workspace);
+    select_model(&mut harness, &session, "virtual/v");
+    (harness, session)
+}
+
+#[test]
+fn the_driver_can_consult_the_advisor() {
+    let local = MockOpenAi::start(vec![call("consult", r#"{"question": "WHICH ONE?"}"#)], vec![]);
+    let remote = MockOpenAi::start(vec![StreamStep::Text("TAKE THE FIRST".into())], vec![]);
+    let ws = workspace("consult");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &virtual_config(&local, &remote, ADVISOR));
+    let turn = harness.prompt(&session, "choose");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+
+    let bodies = local.bodies();
+    assert!(offers_consult(&bodies[0]));
+    let result = last_message(&bodies[1]);
+    assert!(result.contains("TAKE THE FIRST") && result.contains("big-model"), "{result}");
+
+    let asked = remote.bodies();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["model"], "big-model");
+    assert!(asked[0].get("tools").is_none(), "the advisor must not get tools");
+    assert!(last_message(&asked[0]).contains("WHICH ONE?"));
+    // The user sees who was asked, why, and what it cost.
+    let shown = serde_json::to_string(&harness.updates).unwrap();
+    assert!(shown.contains("Advice from big-model: WHICH ONE?"), "{shown}");
+    assert!(shown.contains("tokens]"), "{shown}");
+}
+
+#[test]
+fn repeated_failures_fetch_advice_once() {
+    let missing = |n: usize| call("read_file", &format!(r#"{{"path": "missing-{n}"}}"#));
+    let local = MockOpenAi::start((0..5).map(missing).collect(), vec![]);
+    let remote = MockOpenAi::start(vec![StreamStep::Text("LIST THE FILES".into())], vec![]);
+    let ws = workspace("stuck");
+    let (mut harness, session) =
+        start_virtual(&local, ws.path(), &virtual_config(&local, &remote, ADVISOR));
+    let turn = harness.prompt(&session, "read it");
+    assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+
+    // Five failures: advice after the third, then counting starts over.
+    assert_eq!(remote.request_count(), 1);
+    assert!(last_message(&remote.bodies()[0]).contains("missing-2"));
+    let bodies = local.bodies();
+    let messages = bodies[3]["messages"].as_array().unwrap();
+    let [announced, result] = &messages[messages.len() - 2..] else { unreachable!() };
+    assert_eq!(announced["tool_calls"][0]["function"]["name"], "consult");
+    assert_eq!(announced["tool_calls"][0]["id"], result["tool_call_id"]);
+    assert!(result["content"].as_str().unwrap().contains("LIST THE FILES"), "{result}");
+}
+
+#[test]
+fn advice_limits_hold_across_a_restart() {
+    let ask = || call("consult", r#"{"question": "?"}"#);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let ws = workspace("limits");
+    let extra = format!("{ADVISOR}max_calls_per_session = 1\n");
+    let session;
+    {
+        let local = MockOpenAi::start(vec![ask(), ask()], vec![]);
+        let started = start_virtual(&local, ws.path(), &virtual_config(&local, &remote, &extra));
+        let mut harness = started.0;
+        session = started.1;
+        harness.prompt(&session, "ask twice");
+        assert!(last_message(&local.bodies()[2]).contains("limit"));
+    }
+    let local = MockOpenAi::start(vec![ask()], vec![]);
+    let config = virtual_config(&local, &remote, &extra);
+    let mut harness = Harness::spawn(&local, ws.path(), &config);
+    harness.start_session(ws.path());
+    let id = harness.request(
+        "session/load",
+        serde_json::json!({ "sessionId": session, "cwd": ws.path(), "mcpServers": [] }),
+    );
+    harness.wait_response(id, Duration::from_secs(30));
+    select_model(&mut harness, &session, "virtual/v");
+    harness.prompt(&session, "ask again");
+    assert!(last_message(&local.bodies()[1]).contains("limit"));
+    assert_eq!(remote.request_count(), 1);
+}
+
+#[test]
+fn a_failing_advisor_does_not_end_the_turn() {
+    for answer in [StreamStep::Overflow, StreamStep::Text(String::new())] {
+        let local = MockOpenAi::start(vec![call("consult", r#"{"question": "?"}"#)], vec![]);
+        let remote = MockOpenAi::start(vec![answer.clone()], vec![]);
+        let ws = workspace("no-advice");
+        let (mut harness, session) =
+            start_virtual(&local, ws.path(), &virtual_config(&local, &remote, ADVISOR));
+        let turn = harness.prompt(&session, "choose");
+        assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"), "{answer:?}");
+        assert_eq!(remote.request_count(), 1, "{answer:?}: no retry of a costly call");
+        assert!(last_message(&local.bodies()[1]).starts_with("[error]"), "{answer:?}");
+    }
+}
+
+#[test]
+fn subagents_cannot_consult() {
+    let ask = || call("consult", r#"{"question": "?"}"#);
+    for (tool, arguments) in
+        [("task", r#"{"prompt": "look"}"#), ("research", r#"{"questions": ["look"]}"#)]
+    {
+        // The child tries it anyway.
+        let local = MockOpenAi::start(vec![call(tool, arguments), ask()], vec![]);
+        let remote = MockOpenAi::start(vec![], vec![]);
+        let ws = workspace("child");
+        let (mut harness, session) =
+            start_virtual(&local, ws.path(), &virtual_config(&local, &remote, ADVISOR));
+        harness.prompt(&session, "delegate");
+        let bodies = local.bodies();
+        assert!(offers_consult(&bodies[0]), "{tool}");
+        assert!(!offers_consult(&bodies[1]), "{tool}");
+        assert_eq!(remote.request_count(), 0, "{tool}");
+    }
+}

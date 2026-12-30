@@ -1,5 +1,6 @@
 //! The agent loop: model turn, tool execution, context upkeep.
 
+pub mod advise;
 pub mod context;
 pub mod decide;
 pub mod instructions;
@@ -19,6 +20,7 @@ use crate::config::{Config, Limits, LlmConfig};
 use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit};
 use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
+use self::advise::{CONSULT, StuckDetector};
 use self::context::{Compaction, ConversationState, maybe_compact};
 use self::instructions::ProjectInstructions;
 use self::models::ModelCatalog;
@@ -277,6 +279,9 @@ impl Agent {
         let binding = &roles.driver;
         let mut iterations = 0usize;
         let mut last_text = String::new();
+        let mut detector = StuckDetector::default();
+        let mut advice_used = 0usize;
+        let mut limit_shown = false;
         // Loaded here rather than by the caller, so subagents and research
         // branches follow the same instructions as the top level.
         let mut instructions =
@@ -307,7 +312,7 @@ impl Agent {
             // is the one that was measured. The system prompt and tool schemas
             // are counted too: they are sent on every request and are not part
             // of the message list.
-            let tools = registry.definitions();
+            let tools = offered_tools(registry, roles);
             let overhead = system_message(state, registry, &instructions)
                 .estimated_tokens()
                 + serde_json::to_string(&tools).map(|json| json.len() / 4).unwrap_or(0);
@@ -402,7 +407,7 @@ impl Agent {
                             state,
                             registry,
                             &instructions,
-                            registry.definitions(),
+                            offered_tools(registry, roles),
                         );
                         streamed = binding
                             .client
@@ -488,6 +493,7 @@ impl Agent {
                 });
             }
 
+            let mut stuck = None;
             for (index, call) in calls.iter().enumerate() {
                 if cancel.is_cancelled() {
                     // Every call the assistant message announced needs an
@@ -500,12 +506,33 @@ impl Agent {
                         iterations,
                     });
                 }
-                let view = describe_call(call);
-                sink.tool_started(&view);
-
-                let outcome = self
-                    .execute_call(call, state, registry, approver.clone(), cancel, sink, roles)
-                    .await;
+                let mut view = describe_call(call);
+                // Without an advisor the name is unknown, like any other.
+                let advisor = roles.advisor.as_ref().filter(|_| view.name == CONSULT);
+                let outcome = if let Some(role) = advisor {
+                    let question = view.raw_input.get("question").and_then(Value::as_str);
+                    let question = question.unwrap_or_default().trim().to_string();
+                    view.title = advise::title(role, &question);
+                    sink.tool_started(&view);
+                    if question.is_empty() {
+                        ToolOutcome::err("missing required argument: question")
+                    } else {
+                        let outcome =
+                            advise::consult(role, state, &mut advice_used, &question, cancel).await;
+                        if !outcome.is_error {
+                            detector.reset();
+                            stuck = None;
+                        }
+                        outcome
+                    }
+                } else {
+                    sink.tool_started(&view);
+                    let outcome = self
+                        .execute_call(call, state, registry, approver.clone(), cancel, sink, roles)
+                        .await;
+                    stuck = detector.record(call, &outcome).or(stuck);
+                    outcome
+                };
                 sink.tool_finished(&view, &outcome);
 
                 let mut body = if outcome.is_error {
@@ -527,6 +554,29 @@ impl Agent {
                     }
                 }
                 state.push(Message::tool_result(call.id.clone(), body));
+            }
+
+            // Only after the whole batch, whose results must stay together, and
+            // only if the driver gets another step to use the advice.
+            if let Some(role) = &roles.advisor
+                && iterations < limits.max_iterations
+                && !cancel.is_cancelled()
+                && let Some(reason) = stuck
+            {
+                detector.reset();
+                match advise::limit_reached(role, state, advice_used) {
+                    None => {
+                        advise::fetch(role, state, &mut advice_used, reason, sink, cancel).await;
+                    }
+                    Some(limit) if !limit_shown => {
+                        limit_shown = true;
+                        sink.text(&format!(
+                            "\n[no advice from {}: {limit} is reached; continuing without]\n",
+                            role.binding.model
+                        ));
+                    }
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -875,6 +925,13 @@ impl Agent {
     }
 }
 
+/// The tools the driver sees: the registry's, and `consult` if it has an advisor.
+fn offered_tools(registry: &ToolRegistry, roles: &Roles) -> Vec<crate::llm::ToolDefinition> {
+    let mut tools = registry.definitions();
+    tools.extend(roles.advisor.is_some().then(advise::consult_tool));
+    tools
+}
+
 /// The system prompt as sent, and as measured for compaction.
 fn system_message(
     state: &ConversationState,
@@ -961,7 +1018,7 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
         "run_command" => ToolCategory::Execute,
         "search_files" => ToolCategory::Search,
         "fetch_url" => ToolCategory::Fetch,
-        "update_notes" => ToolCategory::Think,
+        "update_notes" | CONSULT => ToolCategory::Think,
         _ => ToolCategory::Other,
     };
 
@@ -982,6 +1039,7 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
         "run_command" => format!("Run {target}"),
         "fetch_url" => format!("Fetch {target}"),
         "update_notes" => "Update notes".to_string(),
+        CONSULT => "Ask for advice".to_string(),
         "skill" => format!(
             "Load skill {}",
             raw_input.get("name").and_then(Value::as_str).unwrap_or_default()

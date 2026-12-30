@@ -108,7 +108,12 @@ impl LlmClient {
                 .send() => result.with_context(|| format!("POST {}", self.endpoint()))?,
         };
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        // Servers may send the head at once and the body when it is done.
+        let body = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            body = response.text() => body.unwrap_or_default(),
+        };
         if !status.is_success() {
             bail!("chat completion failed with {status}: {}", truncate(&body, 800));
         }

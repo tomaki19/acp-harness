@@ -48,6 +48,9 @@ pub struct PersistedState {
     /// Absent from sessions stored before project instructions existed.
     #[serde(default)]
     pub instruction_dirs: Vec<PathBuf>,
+    /// Stored so that a restart does not reset the session's limit.
+    #[serde(default)]
+    pub advice_calls: usize,
 }
 
 impl From<&ConversationState> for PersistedState {
@@ -57,6 +60,7 @@ impl From<&ConversationState> for PersistedState {
             notes: state.notes.clone(),
             summary: state.summary.clone(),
             instruction_dirs: state.instruction_dirs.clone(),
+            advice_calls: state.advice_calls,
         }
     }
 }
@@ -68,6 +72,8 @@ impl From<PersistedState> for ConversationState {
             notes: persisted.notes,
             summary: persisted.summary,
             instruction_dirs: persisted.instruction_dirs,
+            advice_calls: persisted.advice_calls,
+            decision_failures: 0,
             turns: 0,
         }
     }
