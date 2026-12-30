@@ -12,7 +12,7 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Limits;
-use crate::llm::{ChatRequest, LlmClient, Message};
+use crate::llm::{ChatRequest, LlmClient, LlmError, Message};
 
 /// Everything a session accumulates.
 #[derive(Debug, Default)]
@@ -32,6 +32,10 @@ pub struct ConversationState {
     pub decision_failures: usize,
     /// Number of prompt turns served, for diagnostics.
     pub turns: usize,
+    /// The model selection and reasoning level of the last turn, so that a
+    /// resumed session continues with them.
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 impl ConversationState {
@@ -126,19 +130,29 @@ pub async fn maybe_compact(
     }
 
     let keep = limits.keep_recent_messages.max(2);
-    let mut split = safe_split_index(&state.messages, keep);
-    // A split can leave the history starting on an assistant message, and some
-    // chat templates reject a conversation that does not open with a user turn.
-    // Drop one more so the tail still starts with the request it answers.
-    if split > 0 && state.messages[split].role != "user" {
-        split = safe_split_index(&state.messages, keep.saturating_add(1));
-    }
+    let split = safe_split_index(&state.messages, keep);
     if split == 0 {
+        return Ok(Compaction::NotNeeded);
+    }
+    // Some chat templates reject a conversation that does not open with a user
+    // turn, and in a long run the only one is the request at the very start. It
+    // is kept verbatim in front of the tail: it is the task, after all.
+    let mut kept_request = None;
+    let opening = if state.messages[split].role == "user" {
+        None
+    } else {
+        kept_request = state.messages[..split].iter().rposition(|m| m.role == "user");
+        Some(match kept_request {
+            Some(index) => state.messages[index].clone(),
+            None => Message::user("Continue the work described in your handover note."),
+        })
+    };
+    let dropped_count = split - usize::from(kept_request.is_some());
+    if dropped_count == 0 {
         return Ok(Compaction::NotNeeded);
     }
 
     let dropped: Vec<Message> = state.messages.drain(..split).collect();
-    let dropped_count = dropped.len();
 
     let summary = match summarise(llm, model, &dropped, state.summary.as_deref(), summariser, cancel)
         .await
@@ -162,6 +176,9 @@ pub async fn maybe_compact(
         }
     };
 
+    if let Some(opening) = opening {
+        state.messages.insert(0, opening);
+    }
     state.summary = Some(summary.clone());
     Ok(Compaction::Compacted { dropped: dropped_count, summary_len: summary.len() })
 }
@@ -171,6 +188,11 @@ pub async fn maybe_compact(
 /// Servers word this differently; the check is deliberately broad because the
 /// response to it (compact harder, retry once) is safe and cheap.
 pub fn is_context_overflow(error: &anyhow::Error) -> bool {
+    // The status settles it. Looking for "429" in the text would also match a
+    // token count such as 142937.
+    if error.downcast_ref::<LlmError>().and_then(|e| e.status) == Some(429) {
+        return false;
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
 
     // A rate limit is not an overflow, but its wording overlaps ("too many
@@ -178,7 +200,6 @@ pub fn is_context_overflow(error: &anyhow::Error) -> bool {
     // fix nothing, so exclude it first.
     let rate_limited = text.contains("rate limit")
         || text.contains("rate_limit")
-        || text.contains("429")
         || text.contains("quota");
     if rate_limited {
         return false;
@@ -459,6 +480,9 @@ mod tests {
         assert!(overflow("context_length_exceeded"));
         assert!(overflow("the input is too long for this model"));
 
+        // "429" inside a token count is not a rate limit.
+        assert!(overflow("maximum context length is 131072 tokens, got 142937 tokens"));
+
         // A rate limit mentions tokens too, and must not trigger a lossy
         // compaction that would discard context to fix nothing.
         assert!(!overflow("429 Too Many Requests: rate limit reached"));
@@ -569,5 +593,55 @@ mod tests {
         assert_eq!(result, Compaction::NotNeeded);
         assert_eq!(state.messages.len(), 1);
     }
-}
 
+    /// Compacts everything it may, with a summariser that cannot be reached.
+    async fn compact_all(state: &mut ConversationState) -> Compaction {
+        let config = crate::config::LlmConfig {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..crate::config::LlmConfig::default()
+        };
+        let limits = Limits { compact_threshold: 0.0, ..Limits::default() };
+        let settings = SummariserSettings {
+            max_tokens_field: "max_tokens",
+            max_tokens: 3000,
+            temperature: None,
+        };
+        let llm = LlmClient::new(&config).unwrap();
+        maybe_compact(state, &limits, &llm, "m", 0, settings, &CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn compacting_a_long_run_keeps_the_request_in_front() {
+        let mut state = ConversationState::new();
+        state.push(Message::user("THE TASK"));
+        let mut step = 0;
+        // Twice, since the second pass meets the history the first one left.
+        for _ in 0..2 {
+            for _ in 0..20 {
+                step += 1;
+                state.push(assistant_with_calls(&format!("c{step}")));
+                state.push(Message::tool_result(format!("c{step}"), "output"));
+            }
+            assert!(matches!(compact_all(&mut state).await, Compaction::Compacted { .. }));
+            assert_eq!(state.messages[0], Message::user("THE TASK"));
+            assert_eq!(state.messages[1].role, "assistant");
+            assert_eq!(state.messages.iter().filter(|m| m.role == "user").count(), 1);
+            assert!(state.messages.len() <= 12, "{}", state.messages.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_does_not_claim_progress_by_moving_the_request() {
+        // Only the request lies before the split, and it would be put back.
+        let mut state = ConversationState::new();
+        state.push(Message::user("THE TASK"));
+        for step in 0..5 {
+            state.push(assistant_with_calls(&format!("c{step}")));
+            state.push(Message::tool_result(format!("c{step}"), "output"));
+        }
+        assert_eq!(compact_all(&mut state).await, Compaction::NotNeeded);
+        assert_eq!(state.messages.len(), 11);
+    }
+}

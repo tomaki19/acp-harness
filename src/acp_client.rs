@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionId, PromptRequest,
+    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
     SessionUpdate, StopReason, TextContent,
@@ -57,7 +57,14 @@ pub async fn delegate(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<DelegateOutcome> {
-    let mut child = tokio::process::Command::new(command)
+    // A relative program path is the user's, from where the harness runs. It must
+    // not be looked up in the workspace, where a repository could supply one.
+    let program = if command.contains('/') {
+        std::path::absolute(command).unwrap_or_else(|_| command.into())
+    } else {
+        command.into()
+    };
+    let mut child = tokio::process::Command::new(program)
         .args(args)
         .current_dir(cwd)
         .stdin(ProcessStdio::piped())
@@ -124,32 +131,19 @@ pub async fn delegate(
                             .title
                             .clone()
                             .unwrap_or_else(|| "delegated action".to_string());
+                        let raw_input =
+                            request.tool_call.fields.raw_input.clone().unwrap_or_default();
                         let ask = ApprovalRequest {
+                            // Titles are the peer's own and can be vague.
+                            scope: raw_input.to_string(),
+                            change: None,
                             action: Action::Execute,
                             tool_call_id: request.tool_call.tool_call_id.0.to_string(),
                             title: format!("Peer agent: {title}"),
-                            detail: request
-                                .tool_call
-                                .fields
-                                .raw_input
-                                .clone()
-                                .unwrap_or(serde_json::Value::Null),
+                            detail: raw_input,
                         };
                         let decision = approver.approve(&ask).await;
-                        let outcome = match decision {
-                            Decision::Allow => RequestPermissionOutcome::Selected(
-                                SelectedPermissionOutcome::new(PermissionOptionId::new(
-                                    "allow_once",
-                                )),
-                            ),
-                            // A refusal is reported as an explicit rejection, not
-                            // a cancellation: the peer must know a human said no.
-                            Decision::Reject(_) => RequestPermissionOutcome::Selected(
-                                SelectedPermissionOutcome::new(PermissionOptionId::new(
-                                    "reject_once",
-                                )),
-                            ),
-                        };
+                        let outcome = answer_for(&decision, &request.options);
                         responder.respond(RequestPermissionResponse::new(outcome))
                     }
                 },
@@ -213,6 +207,32 @@ pub async fn delegate(
     }
 }
 
+/// Expresses a decision as one of the options the peer offered.
+///
+/// Option ids are the peer's own, so only the kind says what one means. Consent
+/// was given for this action alone, so "always" is never chosen for it. A peer
+/// that offers nothing fitting is told the request was cancelled.
+fn answer_for(decision: &Decision, options: &[PermissionOption]) -> RequestPermissionOutcome {
+    let wanted: &[PermissionOptionKind] = match decision {
+        Decision::Allow => &[PermissionOptionKind::AllowOnce],
+        // An explicit rejection where possible: the peer should know a human
+        // said no.
+        Decision::Reject(_) => {
+            &[PermissionOptionKind::RejectOnce, PermissionOptionKind::RejectAlways]
+        }
+    };
+    let chosen = wanted.iter().find_map(|kind| options.iter().find(|option| option.kind == *kind));
+    match chosen {
+        Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+            option.option_id.clone(),
+        )),
+        None => {
+            tracing::warn!(?decision, "the peer offers no fitting option; cancelling its request");
+            RequestPermissionOutcome::Cancelled
+        }
+    }
+}
+
 /// Initializes the peer, opens a session, and sends one prompt.
 async fn drive_peer(
     connection: &ConnectionTo<Agent>,
@@ -258,6 +278,7 @@ async fn drive_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::PermissionOptionId;
 
     /// Writes a stub ACP peer that answers initialize, session/new, and one
     /// prompt. Returns its path, or `None` when python3 is unavailable.
@@ -318,6 +339,30 @@ for line in sys.stdin:
         .expect("a healthy peer must answer");
         assert_eq!(outcome.stop_reason, "end_turn");
         assert!(outcome.text.contains("peer says hi"), "{}", outcome.text);
+    }
+
+    #[test]
+    fn a_decision_is_answered_with_an_option_the_peer_offered() {
+        use PermissionOptionKind::*;
+        let answer = |decision: Decision, offered: &[(&str, PermissionOptionKind)]| {
+            let options: Vec<_> = offered
+                .iter()
+                .map(|(id, kind)| {
+                    PermissionOption::new(PermissionOptionId::new(id.to_string()), *id, *kind)
+                })
+                .collect();
+            match answer_for(&decision, &options) {
+                RequestPermissionOutcome::Selected(chosen) => Some(chosen.option_id.0.to_string()),
+                _ => None,
+            }
+        };
+        let no = || Decision::Reject("no".into());
+        let offered = [("always", AllowAlways), ("proceed", AllowOnce), ("abort", RejectOnce)];
+        assert_eq!(answer(Decision::Allow, &offered).as_deref(), Some("proceed"));
+        assert_eq!(answer(no(), &offered).as_deref(), Some("abort"));
+        // Consent for one action is never widened.
+        assert_eq!(answer(Decision::Allow, &offered[..1]), None);
+        assert_eq!(answer(no(), &offered[..1]), None);
     }
 
     #[tokio::test]

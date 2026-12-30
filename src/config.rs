@@ -43,6 +43,7 @@ pub struct BackendConfig {
     pub name: String,
     /// OpenAI-protocol base URL, including the API prefix.
     pub base_url: String,
+    /// Unset inherits the key of `[llm]` only when both are on the same server.
     pub api_key: Option<String>,
     /// Model used when this backend is selected with no explicit model.
     pub model: Option<String>,
@@ -63,7 +64,11 @@ impl BackendConfig {
         LlmConfig {
             base_url: self.base_url.clone(),
             model: self.model.clone().unwrap_or_else(|| fallback.model.clone()),
-            api_key: self.api_key.clone().or_else(|| fallback.api_key.clone()),
+            // A key belongs to the server it was issued for. It is shared only
+            // with another path on that server, never sent to a different one.
+            api_key: self.api_key.clone().or_else(|| {
+                fallback.api_key.clone().filter(|_| same_origin(&self.base_url, &fallback.base_url))
+            }),
             temperature: self.temperature.or(fallback.temperature),
             max_tokens: self.max_tokens.or(fallback.max_tokens),
             max_tokens_field: self
@@ -584,6 +589,14 @@ impl Config {
     }
 }
 
+/// Whether two URLs point at the same scheme, host, and port.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
 fn parse_bool(name: &str, raw: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -711,10 +724,14 @@ mod tests {
         assert_eq!(resolved.model, "second-model");
         assert_eq!(resolved.temperature, Some(0.7));
         // Inherited when unset.
-        assert_eq!(resolved.api_key.as_deref(), Some("fallback-key"));
         assert_eq!(resolved.max_tokens, Some(512));
         assert_eq!(resolved.max_tokens_field, "max_tokens");
         assert!(resolved.echo_reasoning);
+        // The key is not a request-shape setting: another host never gets it.
+        assert_eq!(resolved.api_key, None);
+        let same_server =
+            BackendConfig { base_url: "http://fallback:1/other/v1".into(), ..backend };
+        assert_eq!(same_server.resolve(&fallback).api_key.as_deref(), Some("fallback-key"));
         // The fallback is untouched.
         assert_eq!(fallback.model, "fallback-model");
     }

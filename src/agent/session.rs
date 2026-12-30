@@ -10,6 +10,8 @@
 //! needs to continue (notes, the compaction summary, the message list) round
 //! trips without translation.
 
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -51,6 +53,10 @@ pub struct PersistedState {
     /// Stored so that a restart does not reset the session's limit.
     #[serde(default)]
     pub advice_calls: usize,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl From<&ConversationState> for PersistedState {
@@ -61,6 +67,8 @@ impl From<&ConversationState> for PersistedState {
             summary: state.summary.clone(),
             instruction_dirs: state.instruction_dirs.clone(),
             advice_calls: state.advice_calls,
+            model: state.model.clone(),
+            reasoning_effort: state.reasoning_effort.clone(),
         }
     }
 }
@@ -75,6 +83,8 @@ impl From<PersistedState> for ConversationState {
             advice_calls: persisted.advice_calls,
             decision_failures: 0,
             turns: 0,
+            model: persisted.model,
+            reasoning_effort: persisted.reasoning_effort,
         }
     }
 }
@@ -150,11 +160,17 @@ impl SessionStore {
         let dir = self.root.clone();
         let path_for_write = path.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            // Transcripts hold source code and command output, so only the
+            // owner may read them. A folder that exists keeps its mode.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
             // Write beside the target, then rename: rename is atomic within a
             // filesystem, so a reader sees either the old or the new file.
             let temporary = path_for_write.with_extension("json.tmp");
-            std::fs::write(&temporary, &json)
+            write_private(&temporary, &json)
                 .with_context(|| format!("writing {}", temporary.display()))?;
             std::fs::rename(&temporary, &path_for_write)
                 .with_context(|| format!("replacing {}", path_for_write.display()))?;
@@ -226,6 +242,19 @@ impl SessionStore {
         .await
         .context("session list task")?
     }
+}
+
+/// Writes a file only its owner can read, even over a leftover with wider
+/// permissions.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
 }
 
 /// One row of [`SessionStore::list`].
@@ -337,5 +366,31 @@ mod tests {
         let listed = store.list().await.unwrap();
         let ids: Vec<_> = listed.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(ids, vec!["new", "old"], "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn transcripts_are_private_and_remember_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let store = SessionStore::new(&root);
+
+        let mut state = populated();
+        state.model = Some("remote/m".into());
+        state.reasoning_effort = Some("high".into());
+        store.save("s", Path::new("/w"), &state).await.unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&root.join("s.json"))), (0o700, 0o600));
+
+        // A leftover with wide permissions must not pass them on.
+        std::fs::write(root.join("s.json.tmp"), "").unwrap();
+        let wide = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(root.join("s.json.tmp"), wide).unwrap();
+        store.save("s", Path::new("/w"), &state).await.unwrap();
+        assert_eq!(mode(&root.join("s.json")), 0o600);
+
+        let (loaded, _, _) = store.load("s").await.unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("remote/m"));
+        assert_eq!(loaded.reasoning_effort.as_deref(), Some("high"));
     }
 }

@@ -5,8 +5,8 @@ description: The ACP server adapter — sessions, prompt handling, permission re
 resource: src/acp/mod.rs
 tags: [acp, protocol, module]
 generated:
-  by: process:okf-migrate
-  at: 2026-12-29T17:49:17Z
+  by: claude-code/opus-5.6
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Purpose
@@ -31,7 +31,7 @@ below.
 | `initialize` | request | Replies with the protocol version, `agent_info`, `prompt_capabilities`, and `load_session(persist)` |
 | `session/new` | request | Creates a `Session`: a `Workspace` from the request `cwd` plus `workspace.extra_roots`, empty conversation, fresh cancel token. The response carries `config_options`: a `model` select listing every detected model, and a `thought_level` select when the selected model's endpoint configures `reasoning_levels` |
 | `session/set_config_option` | request | Switches the session's model (`config_id == "model"`, a `backend/model` value id) or thinking level (`config_id == "thought_level"`, one of the endpoint's `reasoning_levels`). Unknown ids are warned and ignored; the response and a `ConfigOptionUpdate` notification echo the full options with the new current values |
-| `session/load` | request | Restores a persisted transcript and **replays it** to the client as notifications |
+| `session/load` | request | Restores a persisted transcript, model and thinking level, **replays** the transcript as notifications, and returns `config_options` |
 | `session/prompt` | request | `spawn`s the turn and returns immediately, running on the session's selected model |
 | `session/cancel` | notification | Cancels the session's cancellation token |
 | `session/set_model`, `session/set_mode` | request (untyped) | Legacy setters acknowledged but not obeyed; the typed `set_config_option` above is the real path |
@@ -77,6 +77,7 @@ Stop reason mapping:
 | `MaxTokens` | `MaxTokens` |
 | `Cancelled` | `Cancelled` |
 | `Refusal` | `Refusal` |
+| `Interrupted` | an error: the connection to the model closed early |
 
 # Content blocks
 
@@ -94,7 +95,8 @@ made only of unsupported blocks is an error, not an empty turn.
 `allow_always`, and `reject_once` options, honouring
 `console.approval_timeout_secs`. A timeout refuses the action; it never hangs the
 turn. An `allow_always` choice is recorded per session so the same request does
-not prompt twice.
+not prompt twice. For a command, "the same" includes the directory it runs in
+(`ApprovalRequest::scope`). File changes are sent as ACP diff content.
 
 The response payload is **nested** because `RequestPermissionOutcome` is serde
 `tag = "outcome"`:

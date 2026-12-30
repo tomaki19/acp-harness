@@ -107,6 +107,9 @@ if [[ "$VERIFY" == 1 ]]; then
     tar -xzf "$TARBALL" -C "$VERIFY_DIR"
     (
         cd "$VERIFY_DIR/$PACKAGE"
+        # install.sh writes a config if there is none; not into the real home.
+        export XDG_CONFIG_HOME="$VERIFY_DIR/config"
+        unset HARNESS_CONFIG
         ./install.sh --prefix "$VERIFY_DIR/prefix" >/dev/null
         "$VERIFY_DIR/prefix/bin/acp-harness" --version >/dev/null
         "$VERIFY_DIR/prefix/bin/acp-harness" --print-config >/dev/null

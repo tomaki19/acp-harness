@@ -172,6 +172,9 @@ model = "default/a-small-model"
 model = "remote/a-large-model"
 ```
 
+A backend on another server never receives the key from `[llm]`; give it its own
+`api_key`. A backend on the same server inherits it.
+
 Only `driver` is required, and `subagent` and `summariser` fall back to it. The
 advisor is asked when
 
@@ -216,7 +219,8 @@ in the wrong place.
 
 What is stored is the loop's own state — messages, notes, and the compaction
 summary — not a rendering of it, so resuming restores the agent's working memory
-rather than just its scrollback.
+rather than just its scrollback. The session's model and thinking level come back
+too.
 
 ### Delegation
 
@@ -316,7 +320,7 @@ mount plan that is the actual boundary:
 | --- | --- |
 | `/usr`, `/etc`, `/opt` | read-only |
 | workspace roots | read-write |
-| `$HOME` | read-only, **not** writable |
+| `$HOME` | read-only, **not** writable; credential folders (`.ssh`, `.gnupg`, `.aws`, `.kube`, …), `.netrc`, and the harness's own configuration and transcripts are hidden |
 | `/tmp`, `/var/tmp`, `/run` | fresh tmpfs — host sockets such as `/run/docker.sock` and the session D-Bus bus are absent |
 | namespaces | all unshared by default, so no network |
 | lifetime | `--die-with-parent`, so nothing outlives the harness |

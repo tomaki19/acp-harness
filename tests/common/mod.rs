@@ -31,6 +31,8 @@ pub enum StreamStep {
     /// HTTP 400 with an overflow message, as an endpoint that cannot fit the
     /// prompt would send.
     Overflow,
+    /// Any other response: status, extra header lines, and body.
+    Raw { status: u16, headers: String, body: String },
 }
 
 /// One call inside a batched assistant message.
@@ -144,7 +146,12 @@ fn serve_connection(
 
     if streaming {
         let step = stream_script.lock().unwrap().pop_front();
+        let mut extra = String::new();
         let (status, payload) = match step {
+            Some(StreamStep::Raw { status, headers, body }) => {
+                extra = headers;
+                (status, body.into_bytes())
+            }
             Some(StreamStep::Text(text)) => (200, sse_text(&text)),
             Some(StreamStep::ToolCall { name, arguments }) => (200, sse_tool_call(&name, &arguments)),
             Some(StreamStep::ToolCalls(calls)) => (200, sse_tool_calls(&calls)),
@@ -162,7 +169,7 @@ fn serve_connection(
         };
         let reason = if status == 200 { "OK" } else { "Bad Request" };
         let head = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
         );
@@ -335,6 +342,10 @@ pub struct Harness {
     events: Receiver<serde_json::Value>,
     next_id: u64,
     pub permissions_answered: usize,
+    /// The kind of option chosen when a request is allowed.
+    pub allow_kind: &'static str,
+    /// Every permission request, as received.
+    pub permissions: Vec<serde_json::Value>,
     pub updates: Vec<serde_json::Value>,
     _dir: tempfile::TempDir,
 }
@@ -388,6 +399,8 @@ impl Harness {
             events: receiver,
             next_id: 0,
             permissions_answered: 0,
+            allow_kind: "allow_once",
+            permissions: Vec::new(),
             updates: Vec::new(),
             // Keep the config file's directory alive as long as the child is.
             _dir: dir,
@@ -449,6 +462,7 @@ impl Harness {
     /// Answers the newest permission request without ending the wait loop:
     /// used by the cancel scenario, which must react mid-turn.
     pub fn answer_permission(&mut self, event: &serde_json::Value, allow: bool) {
+        self.permissions.push(event.clone());
         let options = event
             .pointer("/params/options")
             .and_then(serde_json::Value::as_array)
@@ -457,7 +471,7 @@ impl Harness {
         let outcome = if allow {
             let chosen = options
                 .iter()
-                .find(|o| o.get("kind").and_then(serde_json::Value::as_str) == Some("allow_once"))
+                .find(|o| o.get("kind").and_then(serde_json::Value::as_str) == Some(self.allow_kind))
                 .or_else(|| options.first())
                 .and_then(|o| o.get("optionId").cloned())
                 .expect("permission options present");

@@ -96,6 +96,23 @@ pub struct ApprovalRequest {
     pub title: String,
     /// Full details for the confirmation prompt.
     pub detail: Value,
+    /// What an approval "for this session" is limited to beyond the title, such
+    /// as the directory a command runs in. The user is asked again when it
+    /// differs.
+    pub scope: String,
+    /// What a write would do to a file, so the user approves the content and
+    /// not just a name. A subagent's calls are shown nowhere else.
+    pub change: Option<FileChange>,
+}
+
+/// A file before and after a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// Absolute.
+    pub path: std::path::PathBuf,
+    /// `None` for a new file, or one that cannot be shown as text.
+    pub old_text: Option<String>,
+    pub new_text: String,
 }
 
 /// What the user decided.
@@ -419,7 +436,17 @@ impl ToolRegistry {
     // secret and sending it out in a fetch_url query string.
         for (action, summary) in read_gate_targets(name, args) {
             if let Some(reason) = self
-                .gate(action, tool_call_id, summary, args.clone(), true)
+                .gate(
+                    ApprovalRequest {
+                        action,
+                        tool_call_id: tool_call_id.to_string(),
+                        title: summary,
+                        detail: args.clone(),
+                        scope: String::new(),
+                        change: None,
+                    },
+                    true,
+                )
                 .await
             {
                 return ToolOutcome::rejected(reason);
@@ -453,24 +480,11 @@ impl ToolRegistry {
     }
 
     /// Applies the approval policy. Returns the rejection reason when denied.
-    async fn gate(
-        &self,
-        action: Action,
-        tool_call_id: &str,
-        title: String,
-        detail: Value,
-        allowlisted: bool,
-    ) -> Option<String> {
+    async fn gate(&self, request: ApprovalRequest, allowlisted: bool) -> Option<String> {
         let policy: ApprovalPolicy = self.config.console.approval;
-        if !needs_approval(policy, action, allowlisted) {
+        if !needs_approval(policy, request.action, allowlisted) {
             return None;
         }
-        let request = ApprovalRequest {
-            action,
-            tool_call_id: tool_call_id.to_string(),
-            title,
-            detail,
-        };
         match self.approver.approve(&request).await {
             Decision::Allow => None,
             Decision::Reject(reason) => Some(reason),
@@ -495,10 +509,23 @@ impl ToolRegistry {
         let bytes = content.len();
         if let Some(reason) = self
             .gate(
-                Action::Write,
-                tool_call_id,
-                format!("Write {path} ({bytes} bytes)"),
-                json!({ "path": path, "bytes": bytes }),
+                ApprovalRequest {
+                    action: Action::Write,
+                    tool_call_id: tool_call_id.to_string(),
+                    title: format!("Write {path} ({bytes} bytes)"),
+                    detail: json!({
+                        "path": path,
+                        "bytes": bytes,
+                        "overwrites": before.is_some(),
+                        "content": content,
+                    }),
+                    scope: String::new(),
+                    change: Some(FileChange {
+                        path: resolved.clone(),
+                        old_text: shown_text(&resolved).await,
+                        new_text: content.to_string(),
+                    }),
+                },
                 false,
             )
             .await
@@ -558,12 +585,30 @@ impl ToolRegistry {
                 ));
             }
         }
+        let updated = if replace_all {
+            original.replace(old, new)
+        } else {
+            original.replacen(old, new, 1)
+        };
         if let Some(reason) = self
             .gate(
-                Action::Write,
-                tool_call_id,
-                format!("Edit {path} ({occurrences} replacement(s))"),
-                json!({ "path": path, "occurrences": occurrences }),
+                ApprovalRequest {
+                    action: Action::Write,
+                    tool_call_id: tool_call_id.to_string(),
+                    title: format!("Edit {path} ({occurrences} replacement(s))"),
+                    detail: json!({
+                        "path": path,
+                        "occurrences": occurrences,
+                        "old_string": old,
+                        "new_string": new,
+                    }),
+                    scope: String::new(),
+                    change: Some(FileChange {
+                        path: resolved.clone(),
+                        old_text: Some(original.clone()),
+                        new_text: updated.clone(),
+                    }),
+                },
                 false,
             )
             .await
@@ -587,11 +632,6 @@ impl ToolRegistry {
             }
             Err(e) => return ToolOutcome::err(format!("re-reading {path}: {e}")),
         }
-        let updated = if replace_all {
-            original.replace(old, new)
-        } else {
-            original.replacen(old, new, 1)
-        };
         match tokio::fs::write(&resolved, updated).await {
             Ok(()) => ToolOutcome::ok(format!("edited {path} ({occurrences} replacement(s))")),
             Err(e) => ToolOutcome::err(format!("writing {path}: {e}")),
@@ -626,10 +666,14 @@ impl ToolRegistry {
         };
         if let Some(reason) = self
             .gate(
-                Action::Delete,
-                tool_call_id,
-                format!("Delete {path}"),
-                json!({ "path": path }),
+                ApprovalRequest {
+                    action: Action::Delete,
+                    tool_call_id: tool_call_id.to_string(),
+                    title: format!("Delete {path}"),
+                    detail: json!({ "path": path }),
+                    scope: String::new(),
+                    change: None,
+                },
                 false,
             )
             .await
@@ -685,10 +729,15 @@ impl ToolRegistry {
         let allowlisted = command_allowlisted(&self.config.console.allowlist, command);
         if let Some(reason) = self
             .gate(
-                Action::Execute,
-                tool_call_id,
-                format!("Run: {command}"),
-                json!({ "command": command, "cwd": cwd.display().to_string() }),
+                ApprovalRequest {
+                    action: Action::Execute,
+                    tool_call_id: tool_call_id.to_string(),
+                    title: format!("Run: {command}"),
+                    detail: json!({ "command": command, "cwd": cwd.display().to_string() }),
+                    // `./build.sh` is a different program in every directory.
+                    scope: cwd.display().to_string(),
+                    change: None,
+                },
                 allowlisted,
             )
             .await
@@ -702,10 +751,22 @@ impl ToolRegistry {
             self.workspace.roots(),
             timeout_secs,
             self.config.console.allow_network,
+            self.config.limits.max_tool_output_bytes,
             cancel,
         )
         .await
     }
+}
+
+/// A file's current text for an approval prompt, unless it is missing, not
+/// text, or too large to be worth showing.
+async fn shown_text(path: &std::path::Path) -> Option<String> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    tokio::fs::read_to_string(path).await.ok()
 }
 
 /// Largest index <= `limit` on a char boundary.

@@ -5,7 +5,7 @@ description: Constraints that must hold. Each one exists because breaking it pro
 tags: [invariants, safety, must-read]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T13:35:55Z
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Why this file exists
@@ -93,6 +93,10 @@ plain arguments, and any shell metacharacter, newline, quote, backslash, or glob
 disqualifies a line. Prefix matching is not a safety boundary when the string is
 handed to `sh`: `ls; rm -rf ~` shares a prefix with `ls`.
 
+**A prompt shows what will happen.** Writes and edits carry their content, and an
+"always" answer covers a command only in the directory it was given for. A peer's
+request is answered with an option the peer offered, never a wider one.
+
 Anything that can mutate state is gated: write, edit, delete, and execute. Reads
 and fetches are gated only under `approval = "always"`.
 
@@ -109,6 +113,14 @@ The mount plan is the boundary, and two details in it are load-bearing:
   nothing executes at all.
 - The availability probe and the real invocation must share `mount_plan()`. A
   probe that builds a different sandbox than the one used is not a probe.
+
+**Credentials in `$HOME` are covered up.** The sandbox has no network by default,
+but command output goes to the model, so a readable key is a leaked key.
+
+# Keys
+
+**A key goes only to the server it was configured for.** A backend inherits the
+`[llm]` key only on the same scheme, host and port.
 
 # Tool output
 
@@ -139,8 +151,9 @@ extra walk-back is both unnecessary and harmful. Only walking back over `tool`
 messages is correct. Pinned by `a_tool_only_run_can_still_be_compacted`, which
 fails on 81 messages with 40 tool exchanges if the extra loop returns.
 
-**A split must not leave the history opening on an assistant message.** Strict
-chat templates reject that, so if the boundary is not a user turn, drop one more.
+**A split must not lose the task or open on an assistant message.** The latest user
+request goes back to the front of the history; strict chat templates also need a
+user message there.
 
 Compaction must also **restore drained messages when the turn is cancelled** —
 cancellation is a turn ending, not a failure to fall back from.
@@ -169,6 +182,9 @@ Two rules keep that estimate honest:
 a batch — on cancellation, for instance — must synthesise results for the calls
 that never ran. A strict endpoint rejects every later request in the session
 otherwise, and the failure appears long after its cause.
+
+**An answer that was cut off is never a finished one.** Its tool calls are dropped,
+it is marked in the history, and a lost connection is not `EndTurn`.
 
 **A batch of calls costs one iteration.** The budget counts model calls, so
 everything in one assistant message runs before the next request. Batching is

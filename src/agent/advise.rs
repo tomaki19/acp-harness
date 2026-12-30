@@ -106,11 +106,12 @@ pub async fn consult(
                     format!("about {} tokens", sent + received)
                 }
             };
-            ToolOutcome::ok(format!("{}\n\n[{}, {tokens}]", turn.content.trim(), binding.model))
+            let cut = if turn.interrupted { ", cut off before the end" } else { "" };
+            ToolOutcome::ok(format!("{}\n\n[{}, {tokens}{cut}]", turn.content.trim(), binding.model))
         }
         Err(_) if cancel.is_cancelled() => ToolOutcome::err("cancelled before the advisor answered"),
         Err(error) => {
-            ToolOutcome::err(format!("the advisor could not be reached: {error}. Continue on your own."))
+            ToolOutcome::err(format!("the advisor could not be reached: {error:#}. Continue on your own."))
         }
     }
 }

@@ -5,8 +5,8 @@ description: The OpenAI chat-completions client — SSE streaming, retries, canc
 resource: src/llm/
 tags: [llm, openai, module, http]
 generated:
-  by: process:okf-migrate
-  at: 2026-12-29T17:49:17Z
+  by: claude-code/opus-5.6
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Files
@@ -30,9 +30,9 @@ generated:
 
 The response is SSE. `find_frame_end` handles both `\n\n` and `\r\n\r\n`; a
 frame whose payload is `[DONE]` ends the stream. A stream that ends without a
-finish reason or `[DONE]` logs a warning and returns what accumulated rather than
-failing — partial output is more useful than an error, and the finish reason tells
-the loop whether to trust it.
+finish reason or `[DONE]` returns what accumulated with `AssistantTurn::interrupted`
+set, and the agent ends the turn as `StopReason::Interrupted`. A last frame without
+a blank line after it still counts.
 
 `reasoning_content` is captured separately from `content` so a reasoning model's
 thinking can be streamed to the client without polluting the answer. Whether it is
@@ -51,11 +51,11 @@ Retryable means: transport failure (timeout, connect, request), HTTP 429, or 5xx
 and only **before any output has been emitted**. The agent's overflow recovery
 follows the same rule, for the same reason. Retrying after partial output
 would duplicate text on the client. Backoff is 0.5s, 1s, 2s, 4s, capped at 8s, for
-`llm.max_retries` (default 3). A `Retry-After` header is surfaced in the error
-context.
+`llm.max_retries` (default 3). A `Retry-After` header is waited out up to
+`MAX_RETRY_AFTER` (120 s); a longer one fails at once.
 
-The transient marker travels in the anyhow context chain, so the original error
-and its message survive to the caller.
+Failures are a typed `LlmError` (message, status, `transient`, `retry_after`) in the
+anyhow chain. Classify by its fields, not by the text.
 
 # Endpoint quirks
 

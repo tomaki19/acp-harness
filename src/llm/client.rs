@@ -151,7 +151,7 @@ impl LlmClient {
             body = response.text() => body.unwrap_or_default(),
         };
         if !status.is_success() {
-            bail!("chat completion failed with {status}: {}", truncate(&body, 800));
+            return Err(LlmError::from_status(status, &body, None).into());
         }
         let value: serde_json::Value =
             serde_json::from_str(&body).context("parsing completion response")?;
@@ -220,13 +220,15 @@ impl LlmClient {
             {
                 Ok(turn) => return Ok(turn),
                 Err(error) => {
+                    let asked = error.downcast_ref::<LlmError>().and_then(|e| e.retry_after);
                     let retryable = !emitted
                         && attempt <= self.config.max_retries
-                        && is_retryable(&error);
+                        && is_retryable(&error)
+                        && asked.is_none_or(|wait| wait <= MAX_RETRY_AFTER);
                     if !retryable {
                         return Err(error);
                     }
-                    let delay = backoff(attempt);
+                    let delay = asked.unwrap_or_default().max(backoff(attempt));
                     tracing::warn!(
                         %error,
                         attempt,
@@ -268,17 +270,10 @@ impl LlmClient {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok());
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
             let body = response.text().await.unwrap_or_default();
-            let mut error = anyhow::anyhow!(
-                "chat completion failed with {status}: {}",
-                truncate(&body, 800)
-            );
-            if let Some(seconds) = retry_after {
-                error = error.context(format!("retry after {seconds}s"));
-            }
-            // Stash the status so `is_retryable` can inspect it.
-            return Err(wrap(error, status.is_server_error() || status.as_u16() == 429));
+            return Err(LlmError::from_status(status, &body, retry_after).into());
         }
 
         let mut stream = response.bytes_stream();
@@ -322,50 +317,88 @@ impl LlmClient {
             }
         }
 
+        // Some servers close without the blank line that ends the last frame.
+        if !saw_done && !buffer.is_empty() {
+            let text = String::from_utf8_lossy(&buffer);
+            match handle_frame(&text, &mut accumulator, on_event, emitted)? {
+                FrameOutcome::Done => saw_done = true,
+                FrameOutcome::Finished => saw_finish = true,
+                FrameOutcome::Continue => {}
+            }
+        }
+
         // A stream that ended without a terminator is a truncated answer, not
         // a finished one.
-        if !saw_done && !saw_finish {
+        let interrupted = !saw_done && !saw_finish;
+        if interrupted {
             if !(*emitted) {
-                return Err(wrap(
-                    anyhow::anyhow!("stream ended before any output"),
-                    true,
-                ));
+                return Err(LlmError {
+                    message: "stream ended before any output".into(),
+                    status: None,
+                    transient: true,
+                    retry_after: None,
+                }
+                .into());
             }
             tracing::warn!("stream ended without a finish_reason or [DONE] marker");
         }
 
-        let turn = accumulator.finish();
+        let mut turn = accumulator.finish();
+        turn.interrupted = interrupted;
         self.meter.record(&turn);
         Ok(turn)
     }
 }
 
-/// Marks an error as worth retrying (transport failure, 429, or 5xx).
+/// The longest `Retry-After` worth waiting for. Beyond it the user is better
+/// served by the error than by a turn that seems to hang.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+
+/// A request the endpoint answered with a failure.
 ///
-/// The marker travels in the anyhow context chain, so the original error and
-/// its message survive for the caller.
-struct Transient;
+/// Typed, so that callers decide by its fields and never by its wording, and
+/// the message stays fit to show to a user.
+#[derive(Debug)]
+pub struct LlmError {
+    message: String,
+    /// The HTTP status, if there was a response.
+    pub status: Option<u16>,
+    /// Worth retrying: 429, 5xx, or a connection that gave nothing.
+    transient: bool,
+    /// How long the endpoint asked to wait.
+    retry_after: Option<Duration>,
+}
 
-impl std::fmt::Display for Transient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(TRANSIENT_MARKER)
+impl LlmError {
+    fn from_status(
+        status: reqwest::StatusCode,
+        body: &str,
+        retry_after: Option<Duration>,
+    ) -> Self {
+        let mut message =
+            format!("chat completion failed with {status}: {}", truncate(body, 800));
+        if let Some(wait) = retry_after {
+            message.push_str(&format!(" (retry after {}s)", wait.as_secs()));
+        }
+        Self {
+            message,
+            status: Some(status.as_u16()),
+            transient: status.is_server_error() || status.as_u16() == 429,
+            retry_after,
+        }
     }
 }
 
-impl std::fmt::Debug for Transient {
+impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
+        f.write_str(&self.message)
     }
 }
 
-fn wrap(error: anyhow::Error, transient: bool) -> anyhow::Error {
-    if transient { error.context(Transient) } else { error }
-}
-
-const TRANSIENT_MARKER: &str = "__harness_transient__";
+impl std::error::Error for LlmError {}
 
 fn is_retryable(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.to_string() == TRANSIENT_MARKER)
+    error.downcast_ref::<LlmError>().is_some_and(|e| e.transient)
         || error
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_request())
@@ -569,10 +602,15 @@ mod tests {
 
     #[test]
     fn transient_errors_are_flagged() {
-        let transient = wrap(anyhow::anyhow!("boom"), true);
-        assert!(is_retryable(&transient));
-        let permanent = wrap(anyhow::anyhow!("bad request"), false);
-        assert!(!is_retryable(&permanent));
+        let failed = |status: u16| {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            anyhow::Error::from(LlmError::from_status(status, "boom", None))
+        };
+        assert!(is_retryable(&failed(503)));
+        assert!(is_retryable(&failed(429).context("asking the model")));
+        assert!(!is_retryable(&failed(400)));
+        // What a user sees has to say what happened.
+        assert!(failed(503).to_string().contains("503"), "{}", failed(503));
     }
 
     #[test]

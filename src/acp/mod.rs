@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use agent_client_protocol::JsonRpcRequest;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
+    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Diff,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, MessageId,
     NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionId, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
@@ -217,7 +217,7 @@ impl Approver for AcpApprover {
     async fn approve(&self, request: &ApprovalRequest) -> Decision {
         // An approval_id identifies the operation, so "always" sticks to it and
         // does not blanket-approve unrelated operations.
-        let signature = format!("{:?}:{}", request.action, request.title);
+        let signature = format!("{:?}:{}:{}", request.action, request.title, request.scope);
         if let Ok(allowed) = self.always_allowed.lock()
             && allowed.contains(&signature)
         {
@@ -231,13 +231,17 @@ impl Approver for AcpApprover {
         } else {
             request.tool_call_id.clone()
         };
-        let tool_call = ToolCallUpdate::new(
-            ToolCallId::new(approval_id),
-            ToolCallUpdateFields::new()
-                .title(request.title.clone())
-                .kind(ToolKind::Other)
-                .raw_input(request.detail.clone()),
-        );
+        let mut fields = ToolCallUpdateFields::new()
+            .title(request.title.clone())
+            .kind(ToolKind::Other)
+            .raw_input(request.detail.clone());
+        if let Some(change) = &request.change {
+            fields = fields.content(vec![ToolCallContent::Diff(
+                Diff::new(change.path.clone(), change.new_text.clone())
+                    .old_text(change.old_text.clone()),
+            )]);
+        }
+        let tool_call = ToolCallUpdate::new(ToolCallId::new(approval_id), fields);
         let options = vec![
             PermissionOption::new(
                 PermissionOptionId::new("allow_once"),
@@ -767,6 +771,13 @@ fn handle_prompt(
                     "turn finished"
                 );
                 let stop = match turn.stop_reason {
+                    // ACP has no stop reason for this, and any it has would
+                    // pass off half an answer as a normal ending.
+                    HarnessStop::Interrupted => {
+                        return responder.respond_with_internal_error(
+                            "the connection to the model closed before the answer was complete",
+                        );
+                    }
                     HarnessStop::EndTurn => StopReason::EndTurn,
                     HarnessStop::MaxIterations => StopReason::MaxTurnRequests,
                     HarnessStop::MaxTokens => StopReason::MaxTokens,
@@ -776,8 +787,8 @@ fn handle_prompt(
                 prompt_response(stop, turn.usage)?
             }
             Err(error) => {
-                tracing::error!(session = %session.id.0, %error, "turn failed");
-                responder.respond_with_internal_error(error.to_string())?;
+                tracing::error!(session = %session.id.0, error = %format!("{error:#}"), "turn failed");
+                responder.respond_with_internal_error(format!("{error:#}"))?;
                 return Ok(());
             }
         };
@@ -828,7 +839,7 @@ fn handle_load_session(
             Ok(loaded) => loaded,
             Err(error) => {
                 responder.respond_with_internal_error(format!(
-                    "cannot load session {}: {error}",
+                    "cannot load session {}: {error:#}",
                     session_id.0
                 ))?;
                 return Ok(());
@@ -856,6 +867,16 @@ fn handle_load_session(
         // has the history in hand.
         replay_history(&connection_for_task, &session_id, &state);
 
+        // Continue on the model the session last used, if it is still there.
+        let catalog = server.agent.catalog();
+        let selected = state
+            .model
+            .clone()
+            .filter(|model| catalog.find(model).is_some())
+            .unwrap_or_else(|| catalog.default_value_id.clone());
+        let effort = state.reasoning_effort.clone();
+        let options = config_options(&server.agent, catalog, &selected, effort.as_deref());
+
         let session = Arc::new(Session {
             id: session_id,
             workspace,
@@ -863,16 +884,14 @@ fn handle_load_session(
             state: Mutex::new(state),
             cancel: StdMutex::new(CancellationToken::new()),
             always_allowed: Arc::new(StdMutex::new(HashSet::new())),
-            selected_model: Arc::new(StdMutex::new(
-                server.agent.catalog().default_value_id.clone(),
-            )),
-            reasoning_effort: Arc::new(StdMutex::new(None)),
+            selected_model: Arc::new(StdMutex::new(selected)),
+            reasoning_effort: Arc::new(StdMutex::new(effort)),
         });
         if let Err(error) = server.insert(session) {
             responder.respond_with_internal_error(error)?;
             return Ok(());
         }
-        responder.respond(LoadSessionResponse::new())
+        responder.respond(LoadSessionResponse::new().config_options(options))
     })
 }
 

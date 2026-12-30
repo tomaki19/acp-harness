@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolOutcome;
+use crate::agent::session::SessionStore;
+use crate::config::Config;
 
 /// Variables the child inherits. Everything else is dropped.
 const ENV_KEEP: [&str; 4] = ["LANG", "LC_ALL", "TERM", "TMPDIR"];
@@ -35,8 +37,8 @@ enum Sandbox {
 ///
 /// The mount plan is the security boundary: system paths are read-only, the
 /// workspace roots are the only writable host content, `$HOME` is bound
-/// **read-only** (so a toolchain there works and secrets there stay readable
-/// but never writable), and `/tmp` and `/run` are fresh tmpfs mounts so host
+/// **read-only** with credentials covered up (so a toolchain there works; see
+/// [`credential_covers`]), and `/tmp` and `/run` are fresh tmpfs mounts so host
 /// sockets (Docker, the session D-Bus bus) are unreachable. `--unshare-all`
 /// drops the network unless the configuration allows it. Commands are confined
 /// to the workspace because nothing else writable exists.
@@ -97,21 +99,8 @@ fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String>
     // bind over a path wins: binding a read-only `$HOME` after a workspace that
     // lives under it silently makes that workspace read-only, so every command
     // that writes to the project fails with "Read-only file system".
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        if home.is_dir() && !roots.iter().any(|root| home.starts_with(root)) {
-            let target = home.to_string_lossy().to_string();
-            args.extend(["--ro-bind".into(), target.clone(), target]);
-        }
-    }
-
-    // The workspace itself is the only writable host content. Bind each root
-    // that is not already covered by a system path. Last, so it wins over the
-    // read-only home above.
-    for root in roots {
-        let target = root.to_string_lossy().to_string();
-        args.extend(["--bind".into(), target.clone(), target]);
-    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_dir());
+    args.extend(home_and_root_mounts(home.as_deref(), roots));
 
     if !allow_network {
         // Unshare every namespace, including the network.
@@ -129,6 +118,76 @@ fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String>
     args.push("--new-session".into());
     args.extend(["--chdir".into(), cwd.to_string_lossy().to_string()]);
 
+    args
+}
+
+/// Places under the home directory that hold credentials. No build needs them,
+/// and whatever a command prints is sent to the model endpoint.
+const HIDDEN_IN_HOME: [&str; 12] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".config/gcloud",
+    ".config/gh",
+    ".netrc",
+    ".git-credentials",
+    ".cargo/credentials.toml",
+];
+
+/// The home directory and the workspace roots, which are the only writable host
+/// content. A root that contains the home replaces the read-only one, and the
+/// credentials are covered either way. Any other root comes last: it was named
+/// as a workspace, so it stays visible even inside a covered folder.
+fn home_and_root_mounts(home: Option<&Path>, roots: &[PathBuf]) -> Vec<String> {
+    let bind = |flag: &str, path: &Path| {
+        let target = path.to_string_lossy().to_string();
+        [flag.to_string(), target.clone(), target]
+    };
+    let (around_home, other): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        roots.iter().partition(|root| home.is_some_and(|home| home.starts_with(root)));
+
+    let mut args: Vec<String> =
+        around_home.iter().flat_map(|root| bind("--bind", root)).collect();
+    if let Some(home) = home {
+        if around_home.is_empty() {
+            args.extend(bind("--ro-bind", home));
+        }
+        args.extend(credential_covers(home));
+    }
+    args.extend(other.iter().flat_map(|root| bind("--bind", root)));
+    args
+}
+
+/// Covers for the credentials under the home directory: an empty folder over a
+/// folder, an unreadable file over a file. The harness's own configuration and
+/// transcripts are covered too, since they hold keys and other projects' code.
+fn credential_covers(home: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    let Ok(real_home) = home.canonicalize() else { return args };
+
+    let mut hidden: Vec<PathBuf> = HIDDEN_IN_HOME.iter().map(|path| home.join(path)).collect();
+    hidden.extend(Config::default_path().and_then(|path| path.parent().map(Path::to_path_buf)));
+    hidden.push(SessionStore::default_root());
+    for path in hidden {
+        // Through links, as dotfile managers use them: covering the link itself
+        // would leave the real folder open. A target outside the home is not
+        // mounted in the first place.
+        let Ok(real) = path.canonicalize() else { continue };
+        let Ok(inside) = real.strip_prefix(&real_home) else { continue };
+        if inside.as_os_str().is_empty() {
+            continue;
+        }
+        let covered = home.join(inside).to_string_lossy().to_string();
+        if real.is_dir() {
+            args.extend(["--tmpfs".into(), covered]);
+        } else {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), covered]);
+        }
+    }
     args
 }
 
@@ -172,6 +231,7 @@ pub async fn run_command(
     roots: &[PathBuf],
     timeout_secs: u64,
     allow_network: bool,
+    capture_limit: usize,
     cancel: &CancellationToken,
 ) -> ToolOutcome {
     let mut child_cmd = match sandbox_prefix(cwd, roots, allow_network).await {
@@ -221,20 +281,12 @@ pub async fn run_command(
     };
     let pid = child.id();
 
-    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let stderr_pipe = child.stderr.take().expect("stderr was piped");
 
     // Drain both pipes concurrently or a chatty child deadlocks on a full pipe.
-    let stdout_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buffer).await;
-        buffer
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buffer).await;
-        buffer
-    });
+    let stdout_task = tokio::spawn(capture(stdout_pipe, capture_limit));
+    let stderr_task = tokio::spawn(capture(stderr_pipe, capture_limit));
 
     let deadline = Duration::from_secs(timeout_secs);
     let wait = tokio::select! {
@@ -255,13 +307,24 @@ pub async fn run_command(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).to_string();
+    let (stdout, stderr) =
+        (stdout_task.await.unwrap_or_default(), stderr_task.await.unwrap_or_default());
+    // Stated up front, where trimming the report cannot remove it.
+    let mut cut = String::new();
+    for (name, captured) in [("stdout", &stdout), ("stderr", &stderr)] {
+        if captured.dropped() > 0 {
+            cut.push_str(&format!(
+                "[{name} was {} bytes; only its start and end were kept]\n",
+                captured.total
+            ));
+        }
+    }
+    let (stdout, stderr) = (stdout.text(), stderr.text());
 
     if timed_out {
         let reason = if cancel.is_cancelled() { "cancelled" } else { "timed out" };
         return ToolOutcome::err(format!(
-            "command {reason} after {timeout_secs}s\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            "command {reason} after {timeout_secs}s\n{cut}--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
         ));
     }
 
@@ -272,6 +335,7 @@ pub async fn run_command(
         Some(code) => report.push_str(&format!("exit code {code}\n")),
         None => report.push_str("terminated by signal\n"),
     }
+    report.push_str(&cut);
     if !stdout.is_empty() {
         report.push_str("--- stdout ---\n");
         report.push_str(&stdout);
@@ -295,6 +359,56 @@ pub async fn run_command(
     } else {
         ToolOutcome::err(report)
     }
+}
+
+/// The start and the end of a stream, and how long it was. A command can print
+/// faster than memory lasts, and only this much is ever shown.
+#[derive(Debug, Default)]
+struct Captured {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+}
+
+impl Captured {
+    fn dropped(&self) -> usize {
+        self.total - self.head.len() - self.tail.len()
+    }
+
+    fn text(&self) -> String {
+        if self.dropped() == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], &self.tail].concat()).into_owned();
+        }
+        // The cuts can fall inside a character; its remains are left out.
+        let head = match std::str::from_utf8(&self.head) {
+            Err(error) if error.error_len().is_none() => &self.head[..error.valid_up_to()],
+            _ => &self.head,
+        };
+        let remains = self.tail.iter().take(3).take_while(|byte| *byte & 0xC0 == 0x80).count();
+        [String::from_utf8_lossy(head), "\n…\n".into(), String::from_utf8_lossy(&self.tail[remains..])]
+            .concat()
+    }
+}
+
+/// Reads a pipe to its end, keeping at least the first and last `limit` bytes.
+async fn capture(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Captured {
+    let mut captured = Captured::default();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while let Ok(read) = pipe.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        captured.total += read;
+        let to_head = read.min(limit - captured.head.len());
+        captured.head.extend_from_slice(&chunk[..to_head]);
+        captured.tail.extend_from_slice(&chunk[to_head..read]);
+        // Trimmed only now and then, so that each byte is moved about once.
+        if captured.tail.len() > 2 * limit + chunk.len() {
+            let excess = captured.tail.len() - limit;
+            captured.tail.drain(..excess);
+        }
+    }
+    captured
 }
 
 async fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
@@ -329,6 +443,7 @@ mod tests {
             &roots,
             20,
             false,
+            32 * 1024,
             &CancellationToken::new(),
         )
         .await
@@ -375,6 +490,7 @@ mod tests {
             std::slice::from_ref(&root),
             20,
             false,
+            32 * 1024,
             &CancellationToken::new(),
         )
         .await;
@@ -383,18 +499,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_is_not_readable_inside_the_sandbox() {
-        let out = run("ls \"$HOME\" 2>&1 | head -1").await;
-        // HOME is set to the workspace, and the real home is not mounted.
-        let home = std::env::var("HOME").unwrap_or_default();
-        if home.is_empty() {
+    async fn the_real_home_is_visible_but_read_only() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()) else {
             return;
+        };
+        let home = home.display();
+        let out = run(&format!(
+            "test -d '{home}' && echo visible; echo x > '{home}/.harness-probe' || echo refused"
+        ))
+        .await;
+        assert!(out.output.contains("visible"), "{}", out.output);
+        assert!(out.output.contains("refused"), "{}", out.output);
+        assert!(!Path::new(&format!("{home}/.harness-probe")).exists());
+    }
+
+    #[tokio::test]
+    async fn credentials_in_the_home_are_covered_up() {
+        let _guard = super::path_lock().lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().canonicalize().expect("canonical");
+        let (home, root) = (base.join("home"), base.join("work"));
+        std::fs::create_dir_all(home.join("dotfiles/ssh")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(home.join("dotfiles/ssh/id"), "KEY-1").unwrap();
+        std::os::unix::fs::symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".netrc"), "KEY-2").unwrap();
+        std::fs::write(home.join("tool"), "TOOL").unwrap();
+
+        let mut args = mount_plan(&root, std::slice::from_ref(&root), false);
+        let script = format!("cd {} && cat .ssh/id dotfiles/ssh/id .netrc tool; exit 0", home.display());
+        // Also when the home, or a folder around it, is the workspace itself.
+        for root in [&root, &home, &base] {
+            let mut args = args.clone();
+            args.extend(home_and_root_mounts(Some(&home), std::slice::from_ref(root)));
+            let out =
+                Command::new("bwrap").args(&args).args(["sh", "-c", &script]).output().await.unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(text, "TOOL", "{root:?}: {}", String::from_utf8_lossy(&out.stderr));
         }
-        assert!(
-            !out.output.contains("Desktop") && !out.output.contains(".ssh"),
-            "real home appears exposed: {}",
-            out.output
-        );
+
+        // A workspace inside a covered folder was asked for by name.
+        let inside = home.join("dotfiles/ssh");
+        args.extend(home_and_root_mounts(Some(&home), std::slice::from_ref(&inside)));
+        let script = format!("cat {}/id", inside.display());
+        let out = Command::new("bwrap").args(&args).args(["sh", "-c", &script]).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "KEY-1");
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_not_kept_in_memory() {
+        let mut stream = std::io::Cursor::new([vec![b'a'; 1_000_000], b"THE END".to_vec()].concat());
+        let captured = capture(&mut stream, 1000).await;
+        assert_eq!(captured.total, 1_000_007);
+        assert!(captured.head.len() + captured.tail.len() < 80_000);
+        assert!(captured.dropped() > 0);
+        assert!(captured.text().starts_with("aaa") && captured.text().ends_with("THE END"));
+
+        let out = run("head -c 2000000 /dev/zero | tr '\\0' x; echo THE END").await;
+        assert!(out.output.contains("stdout was 2000008 bytes"), "{}", &out.output[..200]);
+        assert!(out.output.contains("THE END"));
+
+        // Neither cut falls between two of these three-byte characters.
+        let wide = "€".repeat(100_000);
+        let captured = capture(&mut std::io::Cursor::new(wide.as_bytes()), 1000).await;
+        assert!(captured.dropped() > 0 && !captured.text().contains('\u{FFFD}'));
+
+        let short = capture(&mut std::io::Cursor::new(b"short"), 1000).await;
+        assert_eq!((short.dropped(), short.text().as_str()), (0, "short"));
     }
 
     #[tokio::test]
@@ -442,6 +613,7 @@ mod tests {
             std::slice::from_ref(&root),
             1,
             false,
+            32 * 1024,
             &CancellationToken::new(),
         )
         .await;
@@ -494,6 +666,7 @@ mod fail_closed_tests {
                         std::slice::from_ref(&root),
                         5,
                         false,
+                        32 * 1024,
                         &CancellationToken::new(),
                     )
                     .await;

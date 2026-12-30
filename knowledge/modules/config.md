@@ -6,7 +6,7 @@ resource: src/config.rs
 tags: [config, module, defaults]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T13:35:55Z
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Loading
@@ -54,7 +54,7 @@ always come from `[llm]`. `[llm]` itself is always the backend named `default`.
 | `name` | *(required)* | Key in `backend/model` ids; must be unique and must not be `default` |
 | `base_url` | *(required)* | Same shape as `[llm].base_url`, including the API prefix |
 | `model` | inherits `[llm].model` | Model for this backend when it is probed or selected |
-| `api_key` | inherits | Sent as a bearer token when present |
+| `api_key` | inherits on the same server only | Sent as a bearer token when present |
 | `temperature`, `max_tokens`, `max_tokens_field`, `echo_reasoning`, `reasoning_levels` | inherit | Per-endpoint request shape |
 
 A backend that cannot be reached at startup is skipped with a warning; the
@@ -80,8 +80,9 @@ Optional, empty by default. Models are named by `backend/model` ids. See
 | `advisor.max_calls_per_session` | 20 | Survives a restart |
 | `advisor.max_context_tokens` | 6000 | Size of the brief, by the harness's estimate |
 
-An empty `api_key` on a backend sends no key; an unset one inherits the key of
-`[llm]`, with a warning when the host differs.
+An empty `api_key` on a backend sends no key. An unset one inherits the key of
+`[llm]` only if scheme, host and port match; otherwise no key is sent and an info
+line says so. `extra_headers` of `[llm]` still go to every backend.
 
 # `limits`
 

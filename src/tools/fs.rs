@@ -68,7 +68,7 @@ pub async fn list_dir(workspace: &Workspace, args: &Value) -> ToolOutcome {
     let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
     let base = resolved.clone();
 
-    let listing = tokio::task::spawn_blocking(move || render_tree(&base, recursive, 0))
+    let listing = tokio::task::spawn_blocking(move || render_tree(&base, recursive))
         .await
         .unwrap_or_else(|e| Err(format!("listing failed: {e}")));
 
@@ -79,26 +79,40 @@ pub async fn list_dir(workspace: &Workspace, args: &Value) -> ToolOutcome {
     }
 }
 
-fn render_tree(dir: &Path, recursive: bool, depth: usize) -> Result<String, String> {
-    // Depth is capped so a huge tree cannot flood the context.
+/// Most rows of one listing, so a huge tree cannot flood the context.
+const MAX_ENTRIES: usize = 2000;
+
+fn render_tree(dir: &Path, recursive: bool) -> Result<String, String> {
+    let mut rows = Vec::new();
+    list_into(&mut rows, dir, recursive, 0)
+        .map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    if rows.len() > MAX_ENTRIES {
+        rows.truncate(MAX_ENTRIES);
+        rows.push("… [entry limit reached]".into());
+    }
+    Ok(rows.join("\n"))
+}
+
+/// Adds a directory's entries, each folder directly followed by its own: the
+/// indentation alone does not say which folder a file is in.
+fn list_into(
+    rows: &mut Vec<String>,
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+) -> std::io::Result<()> {
     const MAX_DEPTH: usize = 4;
-    const MAX_ENTRIES: usize = 2000;
 
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
-    let mut rows: Vec<String> = Vec::new();
-    let mut children: Vec<std::path::PathBuf> = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
 
-    let mut names: Vec<_> = entries.filter_map(Result::ok).collect();
-    names.sort_by_key(|entry| entry.file_name());
-
-    for entry in names {
-        if rows.len() >= MAX_ENTRIES {
-            rows.push("… [entry limit reached]".into());
+    let indent = "  ".repeat(depth);
+    for entry in entries {
+        // One more than shown, so the caller can tell that some were left out.
+        if rows.len() > MAX_ENTRIES {
             break;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path();
-        let indent = "  ".repeat(depth);
         let metadata = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
@@ -106,24 +120,17 @@ fn render_tree(dir: &Path, recursive: bool, depth: usize) -> Result<String, Stri
                 continue;
             }
         };
-        if metadata.is_dir() {
-            rows.push(format!("{indent}{name}/"));
-            if !SKIP_DIRS.contains(&name.as_str()) {
-                children.push(path);
-            }
-        } else {
+        if !metadata.is_dir() {
             rows.push(format!("{indent}{name}  ({} bytes)", metadata.len()));
+            continue;
+        }
+        rows.push(format!("{indent}{name}/"));
+        if recursive && depth < MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
+            // A folder that cannot be read is still listed itself.
+            let _ = list_into(rows, &entry.path(), true, depth + 1);
         }
     }
-
-    if recursive && depth < MAX_DEPTH {
-        for child in children {
-            if let Ok(sub) = render_tree(&child, true, depth + 1) {
-                rows.push(sub);
-            }
-        }
-    }
-    Ok(rows.join("\n"))
+    Ok(())
 }
 
 pub async fn search_files(
@@ -286,5 +293,29 @@ mod tests {
         assert!(out.output.contains("a.txt"));
         assert!(out.output.contains("nested/"));
         assert!(out.output.contains("b.txt"));
+    }
+
+    #[test]
+    fn a_recursive_listing_puts_files_under_their_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join(format!("in_{name}")), "").unwrap();
+        }
+        assert_eq!(
+            render_tree(dir.path(), true).unwrap(),
+            "a/\n  in_a  (0 bytes)\nb/\n  in_b  (0 bytes)"
+        );
+    }
+
+    #[test]
+    fn a_huge_listing_says_that_it_was_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..MAX_ENTRIES + 5 {
+            std::fs::write(dir.path().join(index.to_string()), "").unwrap();
+        }
+        let listing = render_tree(dir.path(), true).unwrap();
+        assert_eq!(listing.lines().count(), MAX_ENTRIES + 1);
+        assert!(listing.ends_with("[entry limit reached]"));
     }
 }

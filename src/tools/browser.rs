@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::ToolOutcome;
+use super::{ToolOutcome, floor_boundary};
 use crate::config::BrowserConfig;
 
 /// A resolver that refuses to hand back a private address.
@@ -153,16 +153,16 @@ pub async fn fetch_url(
         } else if content_type.starts_with("text/") || content_type.contains("json")
             || content_type.contains("xml") || content_type.is_empty()
         {
-            body
+            // Verbatim: in code and YAML the indentation is content.
+            body.trim_end().to_string()
         } else {
             return ToolOutcome::err(format!(
                 "unsupported content type {content_type:?}; this tool reads text only"
             ));
         };
 
-        let trimmed = collapse_blank_lines(&text);
         let header = format!("{url} ({status}, {content_type})\n");
-        let mut out = format!("{header}{trimmed}");
+        let mut out = format!("{header}{text}");
         if out.len() >= max_bytes {
             out.push_str("\n… [response truncated at max_bytes]");
         }
@@ -378,9 +378,13 @@ async fn read_capped(
 }
 
 /// Reduces HTML to readable text: drops non-content elements, turns block
-/// boundaries into newlines, and decodes the common entities.
+/// boundaries into newlines, and decodes the common entities. Whitespace is
+/// tidied everywhere but in `<pre>`, where it is content.
 fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
+    let mut result = String::with_capacity(html.len() / 2);
+    // The section being read, moved to `result` where a `<pre>` starts or ends.
+    let mut out = String::new();
+    let mut in_pre = false;
     let mut rest = html;
 
     // Elements whose content is never readable text.
@@ -422,12 +426,29 @@ fn html_to_text(html: &str) -> String {
             continue;
         }
 
+        if name == "pre" {
+            if tag_lower.starts_with('/') == in_pre {
+                finish_section(&mut result, &mut out, in_pre);
+                in_pre = !in_pre;
+            }
+            rest = &after[close + 1..];
+            continue;
+        }
+        if in_pre {
+            // Highlighters wrap every token in a tag, so tags add no space here.
+            if name == "br" {
+                out.push('\n');
+            }
+            rest = &after[close + 1..];
+            continue;
+        }
+
         // Block-level boundaries become newlines; everything else is spacing.
         // Separators are only inserted when the buffer does not already end in
         // whitespace, so `<b>x</b>` does not produce doubled spaces.
-        const BLOCK: [&str; 20] = [
+        const BLOCK: [&str; 19] = [
             "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section",
-            "article", "header", "footer", "table", "ul", "ol", "blockquote", "pre",
+            "article", "header", "footer", "table", "ul", "ol", "blockquote",
         ];
         if BLOCK.contains(&name.as_str()) {
             push_separator(&mut out, '\n');
@@ -436,7 +457,25 @@ fn html_to_text(html: &str) -> String {
         }
         rest = &after[close + 1..];
     }
-    collapse_blank_lines(&out)
+    finish_section(&mut result, &mut out, in_pre);
+    result
+}
+
+/// Moves a finished section to `result`, on a line of its own.
+fn finish_section(result: &mut String, section: &mut String, preformatted: bool) {
+    let section = std::mem::take(section);
+    let text = if preformatted {
+        section.trim_matches(['\r', '\n']).trim_end().to_string()
+    } else {
+        collapse_blank_lines(&section)
+    };
+    if text.is_empty() {
+        return;
+    }
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    result.push_str(&text);
 }
 
 /// Finds `</name` case-insensitively without copying the haystack, and returns
@@ -497,7 +536,7 @@ fn decode_entities(text: &str) -> String {
         // scans the whole remaining document for every `&`, which is quadratic
         // on text that is mostly ampersands.
         const ENTITY_WINDOW: usize = 11;
-        let window = &tail[..tail.len().min(ENTITY_WINDOW)];
+        let window = &tail[..floor_boundary(tail, ENTITY_WINDOW)];
         let Some(end) = window.find(';').filter(|end| *end > 1) else {
             out.push('&');
             rest = &tail[1..];
@@ -762,5 +801,38 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "too slow");
         assert_eq!(text.matches("text").count(), 20_000);
         assert!(!text.contains("noise"), "{}", &text[..200.min(text.len())]);
+    }
+
+    #[test]
+    fn an_ampersand_before_multibyte_text_does_not_panic() {
+        assert_eq!(html_to_text("<p>R&\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{672c}</p>"), "R&\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{672c}");
+    }
+
+    #[test]
+    fn preformatted_text_keeps_its_indentation() {
+        let html = "<p>  Example:  </p><pre>\n<span>def</span> f():\n    <b>return</b> 1\n</pre><p>after</p>";
+        assert_eq!(html_to_text(html), "Example:\ndef f():\n    return 1\nafter");
+    }
+
+    #[tokio::test]
+    async fn plain_text_is_returned_verbatim() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.py", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            let body = "def f():\n    if x:\n        return 1\n";
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let config = BrowserConfig { allow_private_networks: true, ..BrowserConfig::default() };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let args = serde_json::json!({ "url": url });
+        let out = fetch_url(&http, &config, &args, &CancellationToken::new()).await;
+        assert!(out.output.ends_with("def f():\n    if x:\n        return 1"), "{}", out.output);
     }
 }

@@ -6,7 +6,7 @@ resource: src/tools/
 tags: [tools, module, safety]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T13:35:55Z
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Files
@@ -77,6 +77,8 @@ containment is enforced once. See [policy](/modules/policy.md).
 | Detail | Behaviour |
 |---|---|
 | Paging | `read_file` reports total line count and the window it returned |
+| Listing | A recursive listing puts children under their folder and stops at 2000 rows overall |
+| Approval | Write and edit prompts carry the content or diff, also for subagents |
 | Binary detection | A NUL byte is rejected rather than returned as mojibake |
 | Deletion | Resolved to the *name* approved, so a symlink is unlinked, not followed |
 
@@ -86,6 +88,10 @@ containment is enforced once. See [policy](/modules/policy.md).
 `bwrap … sh -c <command>`. The exact command line the user approved is what runs —
 no rewriting.
 
+Output is bounded while it is read (`capture`): each stream keeps its start and end
+up to `limits.max_tool_output_bytes` and says how much there was, so an endless
+printer cannot exhaust memory.
+
 ## Mount plan
 
 | Inside | Access |
@@ -94,7 +100,7 @@ no rewriting.
 | `/bin`, `/sbin`, `/lib` | `--symlink` to `/usr/…` — never `--ro-bind` |
 | `/lib64`, `/lib32` | `--symlink` when the target exists; `/lib64` is required or nothing executes |
 | workspace roots | read-write |
-| `$HOME` | read-only, and skipped when it is already inside a root |
+| `$HOME` | read-only, or as writable as the root that contains it. In both cases `HIDDEN_IN_HOME`, the harness's config folder and its session store are covered up |
 | `/tmp`, `/run`, `/var/tmp` | fresh tmpfs — host sockets are absent |
 | `/proc`, `/dev` | private |
 | namespaces | `--unshare-all` by default (no network); with `allow_network`, still user/pid/ipc/uts |
@@ -116,7 +122,7 @@ no unsandboxed fallback.
 | IPv6 | only `2000::/3` minus special ranges; NAT64, 6to4, Teredo and IPv4-mapped unwrapped |
 | Redirects | followed manually so every hop is re-checked, capped by `max_redirects` |
 | Size and time | `max_bytes` (2 MiB) and `timeout_secs` (30) |
-| Content type | HTML is reduced to text; non-text types are refused |
+| Content type | HTML is reduced to text, keeping `<pre>` indentation; other text is returned as it is; non-text types are refused |
 
 `html_to_text` drops `script`, `style`, `noscript`, `template`, `svg`, `head`,
 turns block boundaries into newlines, decodes common entities, and collapses blank

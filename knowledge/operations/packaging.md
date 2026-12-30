@@ -4,8 +4,8 @@ title: Packaging and installation
 description: How to build the distributable .tar.gz, what it contains, how it is verified, and how to install it.
 tags: [runbook, packaging, deploy]
 generated:
-  by: process:okf-migrate
-  at: 2026-12-29T18:26:00Z
+  by: claude-code/opus-5.6
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Building the package
@@ -63,7 +63,8 @@ cd acp-harness-v0.1.0-*/
 
 The script verifies its own output before reporting success: it extracts the
 tarball to a scratch prefix, runs `install.sh --prefix <scratch>`, then runs the
-installed binary's `--version` and `--print-config`. If any step fails the
+installed binary's `--version` and `--print-config`, with a scratch
+`XDG_CONFIG_HOME` so your own configuration is neither read nor written. If any step fails the
 script fails, so a green run means the tarball is installable, not merely
 present. The scratch directories are removed afterwards.
 
@@ -87,7 +88,9 @@ pull requests it runs the tests and packages the tarball (uploaded as a
 workflow artifact); on a `v*` tag it additionally publishes a GitHub release
 with the `.tar.gz` and its `.sha256` as assets. The workflow installs
 bubblewrap first, because the sandbox tests run bwrap for real and the
-packaging verification runs the installed binary.
+packaging verification runs the installed binary. Ubuntu's AppArmor blocks
+unprivileged user namespaces, so a step allows them and then checks `bwrap`; this
+step has not yet run on a real runner.
 
 So the release checklist reduces to:
 

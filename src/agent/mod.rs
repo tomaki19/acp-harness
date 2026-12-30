@@ -104,6 +104,8 @@ pub enum StopReason {
     MaxIterations,
     /// The model hit its output token limit mid-answer.
     MaxTokens,
+    /// The connection to the model closed in the middle of an answer.
+    Interrupted,
     /// The client cancelled.
     Cancelled,
     /// The endpoint refused.
@@ -291,6 +293,8 @@ impl Agent {
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
+        state.model = model.map(str::to_string);
+        state.reasoning_effort = reasoning_effort.map(str::to_string);
         let meter = UsageMeter::default();
         let mut roles = self.roles(model);
         roles.reasoning_effort = reasoning_effort.map(str::to_string);
@@ -544,29 +548,28 @@ impl Agent {
             if !turn.content.trim().is_empty() {
                 last_text = turn.content.clone();
             }
-            // Terminators that mean the answer is cut short, not complete.
-            match turn.finish_reason.as_deref() {
+            // Endings that mean the answer is cut short, not complete.
+            let cut_short = match turn.finish_reason.as_deref() {
+                _ if turn.interrupted => {
+                    Some((StopReason::Interrupted, "the connection to the model closed early"))
+                }
                 Some("length") => {
-                    state.push(turn.into_message_with(binding.llm.echo_reasoning));
-                    sink.text("\n[stopping: the model hit its output token limit]\n");
-                    return Ok(TurnResult {
-                        stop_reason: StopReason::MaxTokens,
-                        text: last_text,
-                        iterations,
-                        usage: Usage::default(),
-                    });
+                    Some((StopReason::MaxTokens, "the model hit its output token limit"))
                 }
                 Some("content_filter") => {
-                    state.push(turn.into_message_with(binding.llm.echo_reasoning));
-                    sink.text("\n[stopping: the response was filtered by the provider]\n");
-                    return Ok(TurnResult {
-                        stop_reason: StopReason::Refusal,
-                        text: last_text,
-                        iterations,
-                        usage: Usage::default(),
-                    });
+                    Some((StopReason::Refusal, "the response was filtered by the provider"))
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some((stop_reason, why)) = cut_short {
+                state.push(turn.into_cut_short_message(binding.llm.echo_reasoning));
+                sink.text(&format!("\n[stopping: {why}]\n"));
+                return Ok(TurnResult {
+                    stop_reason,
+                    text: last_text,
+                    iterations,
+                    usage: Usage::default(),
+                });
             }
 
             let calls = turn.tool_calls.clone();
@@ -725,7 +728,7 @@ impl Agent {
                 sink.notes_updated(content);
                 ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
             }
-            "delegate" => self.delegate_to_peer(&args, approver.clone(), cancel).await,
+            "delegate" => self.delegate_to_peer(&args, registry, approver.clone(), cancel).await,
             "research" => {
                 self.fan_out(&args, registry, approver.clone(), cancel, roles, &state.instruction_dirs)
                     .await
@@ -765,7 +768,7 @@ impl Agent {
                         ToolOutcome::err("subagent finished without producing any text")
                     }
                     Ok((text, _)) => ToolOutcome::ok(text),
-                    Err(error) => ToolOutcome::err(format!("subagent failed: {error}")),
+                    Err(error) => ToolOutcome::err(format!("subagent failed: {error:#}")),
                 }
             }
             _ => registry.execute(&call.function.name, &args, &call.id, cancel).await,
@@ -840,6 +843,7 @@ impl Agent {
     async fn delegate_to_peer(
         &self,
         args: &Value,
+        registry: &ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
     ) -> ToolOutcome {
@@ -857,11 +861,11 @@ impl Agent {
             ));
         };
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let outcome = crate::acp_client::delegate(
             &peer.command,
             &peer.args,
-            &cwd,
+            // The session's project, not wherever the harness was started.
+            registry.workspace().primary(),
             prompt,
             approver,
             std::time::Duration::from_secs(self.config.delegate.timeout_secs),
@@ -881,7 +885,7 @@ impl Agent {
                 ToolOutcome::err(format!("peer {peer_name} returned no text"))
             }
             Ok(outcome) => ToolOutcome::ok(format!("[from {peer_name}]\n{}", outcome.text)),
-            Err(error) => ToolOutcome::err(format!("delegating to {peer_name} failed: {error}")),
+            Err(error) => ToolOutcome::err(format!("delegating to {peer_name} failed: {error:#}")),
         }
     }
 
@@ -964,8 +968,8 @@ impl Agent {
                 )
                 .await;
                 let result = match outcome {
-                    Ok(Ok(text)) => Ok(text),
-                    Ok(Err(error)) => Err(format!("{error}")),
+                    Ok(Ok(answer)) => Ok(answer),
+                    Ok(Err(error)) => Err(format!("{error:#}")),
                     Err(_) => Err(format!("timed out after {}s", branch_timeout.as_secs())),
                 };
                 (position, question, result)
@@ -990,14 +994,21 @@ impl Agent {
 
         let mut report = String::new();
         let mut failures = 0usize;
+        let mut incomplete = 0usize;
         for (index, (_, question, outcome)) in results.iter().enumerate() {
             report.push_str(&format!("\n### {}. {question}\n", index + 1));
             match outcome {
-                Ok(text) => {
+                Ok((text, stop)) => {
                     let text = text.trim();
                     if text.is_empty() {
                         failures += 1;
                         report.push_str("(no answer)\n");
+                    } else if *stop != StopReason::EndTurn {
+                        incomplete += 1;
+                        report.push_str(&format!(
+                            "(incomplete: {stop:?}; do not treat this as a finding)\n{}\n",
+                            truncate_chars(text, excerpt)
+                        ));
                     } else if let Some(&first) = seen.get(&normalise_answer(text)) {
                         duplicates += 1;
                         report.push_str(&format!("(duplicate of branch {}'s answer)\n", first + 1));
@@ -1029,11 +1040,16 @@ impl Agent {
         } else {
             header
         };
+        let header = if incomplete > 0 {
+            format!("{header} {incomplete} did not finish; their partial output is marked.")
+        } else {
+            header
+        };
         let combined = format!("{header}\n{report}");
 
         // Partial answers are still useful, but the caller must know they are
         // partial rather than treat a gap as a finding of "nothing there".
-        if failures == results.len() {
+        if failures + incomplete == results.len() {
             return ToolOutcome::err(combined);
         }
         ToolOutcome::ok(combined)
@@ -1088,10 +1104,10 @@ async fn run_branch(
     state: &mut ConversationState,
     cancel: &CancellationToken,
     roles: Roles,
-) -> Result<String> {
+) -> Result<(String, StopReason)> {
     let agent = Agent::new(Arc::new(registry.config().clone()))?;
     let result = agent.drive(state, registry, approver, &NullSink, cancel, &roles).await?;
-    Ok(result.text)
+    Ok((result.text, result.stop_reason))
 }
 
 /// Clamps a result the agent produced itself.
@@ -1126,7 +1142,6 @@ fn truncate_chars(text: &str, limit: usize) -> String {    if text.len() <= limi
     format!("{}…", &text[..end])
 }
 
-/// Human-readable summary of a tool call, used for the title shown in clients.
 /// Answers tool calls that will never run, so the message list stays valid.
 ///
 /// An assistant message that announces calls must be followed by one result per
@@ -1148,6 +1163,7 @@ fn normalise_answer(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Human-readable summary of a tool call, used for the title shown in clients.
 fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
     let raw_input: Value = serde_json::from_str(&call.function.arguments)
         .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));

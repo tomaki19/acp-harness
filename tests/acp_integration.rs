@@ -1152,3 +1152,227 @@ fn usage_reports_can_be_switched_off() {
     assert!(result.get("usage").is_none(), "{result}");
     assert!(updates[0]["used"].as_u64().unwrap() > 100, "{updates:?}");
 }
+
+// ------------------------------------------------- answers that go wrong --
+
+/// One SSE frame.
+fn frame(delta: serde_json::Value, finish: Option<&str>) -> String {
+    let choice = serde_json::json!({ "index": 0, "delta": delta, "finish_reason": finish });
+    format!("data: {}\n\n", serde_json::json!({ "choices": [choice] }))
+}
+
+fn raw(body: String) -> StreamStep {
+    StreamStep::Raw { status: 200, headers: String::new(), body }
+}
+
+fn failure(status: u16, headers: &str, body: &str) -> StreamStep {
+    StreamStep::Raw { status, headers: headers.into(), body: body.into() }
+}
+
+/// Text that ends because the output limit was reached.
+fn cut_text(text: &str) -> StreamStep {
+    let text = frame(serde_json::json!({ "content": text }), None);
+    raw(text + &frame(serde_json::json!({}), Some("length")) + "data: [DONE]\n\n")
+}
+
+fn prompt_raw(harness: &mut Harness, session: &str, text: &str) -> serde_json::Value {
+    let id = harness.request(
+        "session/prompt",
+        serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }),
+    );
+    harness.wait_response(id, Duration::from_secs(60))
+}
+
+#[test]
+fn a_call_cut_off_by_the_output_limit_leaves_a_valid_history() {
+    let call = serde_json::json!({ "tool_calls": [{ "index": 0, "id": "c", "type": "function",
+        "function": { "name": "write_file", "arguments": "{\"path\": \"a\", \"cont" } }] });
+    let cut = frame(call, None) + &frame(serde_json::json!({}), Some("length")) + "data: [DONE]\n\n";
+    let mock = MockOpenAi::start(vec![raw(cut)], vec![]);
+    let ws = workspace("cut-call");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    assert_eq!(harness.prompt(&session, "one").stop_reason.as_deref(), Some("max_tokens"));
+    harness.prompt(&session, "two");
+
+    let bodies = mock.bodies();
+    let messages = bodies[1]["messages"].as_array().unwrap();
+    assert!(messages.iter().all(|m| m.get("tool_calls").is_none()), "{messages:?}");
+    assert!(messages[2]["content"].as_str().unwrap().contains("cut off"), "{messages:?}");
+}
+
+#[test]
+fn a_connection_lost_mid_answer_is_not_a_finished_turn() {
+    let half = frame(serde_json::json!({ "content": "The answer is" }), None);
+    let mock = MockOpenAi::start(vec![raw(half)], vec![]);
+    let ws = workspace("lost");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let response = prompt_raw(&mut harness, &session, "x");
+    assert!(response["error"].to_string().contains("closed before the answer"), "{response}");
+
+    // The half answer stays in history, and the session goes on.
+    assert_eq!(harness.prompt(&session, "go on").stop_reason.as_deref(), Some("end_turn"));
+    assert!(mock.bodies()[1]["messages"].to_string().contains("The answer is"));
+}
+
+#[test]
+fn a_last_frame_without_a_blank_line_still_counts() {
+    let mut body = frame(serde_json::json!({ "content": "all of it" }), Some("stop"));
+    body.truncate(body.len() - 2);
+    let mock = MockOpenAi::start(vec![raw(body)], vec![]);
+    let ws = workspace("last-frame");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let turn = harness.prompt(&session, "x");
+    assert_eq!((turn.stop_reason.as_deref(), turn.text.as_str()), (Some("end_turn"), "all of it"));
+}
+
+#[test]
+fn a_server_error_reaches_the_user_in_its_own_words() {
+    let mock = MockOpenAi::start(vec![failure(503, "", "model is loading")], vec![]);
+    let ws = workspace("503");
+    let config = config_for(&mock, 10, 0.65).replace("[session]", "max_retries = 0\n\n[session]");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    let error = prompt_raw(&mut harness, &session, "x")["error"].to_string();
+    assert!(error.contains("503") && error.contains("model is loading"), "{error}");
+    assert!(!error.contains("__harness"), "{error}");
+}
+
+#[test]
+fn retry_after_is_respected() {
+    let ws = workspace("retry-after");
+    let mock = MockOpenAi::start(vec![failure(429, "Retry-After: 2\r\n", "slow down")], vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let started = std::time::Instant::now();
+    assert_eq!(harness.prompt(&session, "x").stop_reason.as_deref(), Some("end_turn"));
+    assert!(started.elapsed() >= Duration::from_secs(2), "{:?}", started.elapsed());
+
+    // An hour is not worth waiting for: say so at once.
+    let mock = MockOpenAi::start(vec![failure(429, "Retry-After: 3600\r\n", "come back later")], vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let error = prompt_raw(&mut harness, &session, "x")["error"].to_string();
+    assert!(error.contains("retry after 3600s"), "{error}");
+    assert_eq!(mock.request_count(), 1);
+}
+
+#[test]
+fn a_research_branch_that_was_cut_off_is_not_a_finding() {
+    let mock = MockOpenAi::start(
+        vec![call("research", r#"{"questions": ["q"]}"#), cut_text("It is safe because")],
+        vec![],
+    );
+    let ws = workspace("research-cut");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    let digest = last_message(mock.bodies().last().unwrap());
+    assert!(digest.contains("incomplete: MaxTokens"), "{digest}");
+    assert!(digest.contains("[error]"), "no branch finished: {digest}");
+}
+
+// ------------------------------------------------------- what is approved --
+
+#[test]
+fn a_subagents_write_shows_its_content_for_approval() {
+    let mock = MockOpenAi::start(
+        vec![
+            call("task", r#"{"prompt": "t"}"#),
+            call("write_file", r#"{"path": "a.sh", "content": "new text"}"#),
+            call("edit_file", r#"{"path": "a.sh", "old_string": "new", "new_string": "newer"}"#),
+        ],
+        vec![],
+    );
+    let ws = workspace("shown");
+    write(ws.path(), "a.sh", "old text");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+
+    let diff = |index: usize| harness.permissions[index]["params"]["toolCall"]["content"][0].clone();
+    assert_eq!(diff(0)["type"], "diff", "{}", harness.permissions[0]);
+    assert_eq!((&diff(0)["oldText"], &diff(0)["newText"]), (&"old text".into(), &"new text".into()));
+    assert_eq!(diff(1)["newText"], "newer text");
+    assert_eq!(std::fs::read_to_string(ws.path().join("a.sh")).unwrap(), "newer text");
+}
+
+#[test]
+fn allowing_a_command_for_the_session_is_limited_to_its_directory() {
+    let run = |dir: &str| call("run_command", &format!(r#"{{"command": "true", "cwd": "{dir}"}}"#));
+    let mock = MockOpenAi::start(vec![run("a"), run("a"), run("b")], vec![]);
+    let ws = workspace("scope");
+    write(ws.path(), "a/x", "");
+    write(ws.path(), "b/x", "");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    harness.allow_kind = "allow_always";
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    assert_eq!(harness.permissions_answered, 2, "once per directory");
+}
+
+#[test]
+fn a_peer_works_in_the_session_workspace_and_gets_its_own_option() {
+    let ws = workspace("peer");
+    let tools = workspace("peer-bin");
+    let peer = tools.path().join("peer.py");
+    std::fs::write(&peer, r#"import json, os, sys
+def send(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line); method, i = m.get("method"), m.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        cwd = m["params"]["cwd"]
+        send({"jsonrpc": "2.0", "id": i, "result": {"sessionId": "s"}})
+    elif method == "session/prompt":
+        turn = i
+        send({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {
+            "sessionId": "s", "toolCall": {"toolCallId": "t", "title": "do"},
+            "options": [{"optionId": "proceed", "name": "Yes", "kind": "allow_once"}]}})
+    elif i == 99:
+        text = "|".join([cwd, os.getcwd(), m["result"]["outcome"].get("optionId", "none")])
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+        send({"jsonrpc": "2.0", "id": turn, "result": {"stopReason": "end_turn"}})
+"#).unwrap();
+    let mock = MockOpenAi::start(vec![call("delegate", r#"{"peer": "p", "prompt": "hi"}"#)], vec![]);
+    let config = config_for(&mock, 10, 0.65)
+        + &format!(
+            "\n[[delegate.peers]]\nname = \"p\"\ndescription = \"d\"\ncommand = \"python3\"\nargs = [\"{}\"]\n",
+            peer.display()
+        );
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    let root = ws.path().canonicalize().unwrap().display().to_string();
+    let answer = last_message(mock.bodies().last().unwrap());
+    assert!(answer.contains(&format!("{root}|{root}|proceed")), "{answer}");
+}
+
+#[test]
+fn a_resumed_session_keeps_its_model() {
+    let start = || MockOpenAi::start_with_models(vec![], vec![], vec!["mock-model".into(), "other".into()]);
+    let ws = workspace("resume-model");
+    let mock = start();
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    select_model(&mut harness, &session, "default/other");
+    harness.prompt(&session, "x");
+    drop(harness);
+
+    let mock = start();
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    harness.start_session(ws.path());
+    let id = harness.request(
+        "session/load",
+        serde_json::json!({ "sessionId": session, "cwd": ws.path(), "mcpServers": [] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert_eq!(response["result"]["configOptions"][0]["currentValue"], "default/other", "{response}");
+    harness.prompt(&session, "y");
+    assert_eq!(mock.bodies().last().unwrap()["model"], "other");
+}

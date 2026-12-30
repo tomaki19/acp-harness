@@ -51,6 +51,16 @@ jobs:
       - name: install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
 
+      # Ubuntu restricts unprivileged user namespaces through AppArmor, and
+      # bwrap then fails with "setting up uid map: Permission denied". The
+      # runner is thrown away afterwards, so lifting it here is fine. The last
+      # line fails early and clearly if the sandbox still cannot be built.
+      - name: allow the sandbox
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if sysctl -n "$key" >/dev/null 2>&1; then sudo sysctl -w "$key=0"; fi
+          bwrap --unshare-all --ro-bind / / true
+
       - name: test
         run: cargo test --locked
 

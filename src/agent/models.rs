@@ -95,7 +95,11 @@ pub async fn detect(config: &Config) -> ModelCatalog {
             tracing::warn!("the backend name \"virtual\" is reserved for virtual models; skipping it");
             continue;
         }
-        backends.push((backend.name.clone(), backend.resolve(&config.llm)));
+        let resolved = backend.resolve(&config.llm);
+        if resolved.api_key.is_none() && config.llm.api_key.is_some() {
+            tracing::info!(backend = %backend.name, "no api_key set; the one from [llm] is not sent to another server");
+        }
+        backends.push((backend.name.clone(), resolved));
     }
 
     let probes = backends.iter().map(|(name, llm)| async move {
@@ -161,7 +165,6 @@ fn virtual_entries(config: &Config, known: &[ModelEntry]) -> Vec<ModelEntry> {
             if !known.iter().any(|entry| entry.value_id == id) {
                 tracing::warn!(name, model = id, "model is not in its backend's list");
             }
-            warn_about_inherited_key(config, id);
         }
         entries.push(ModelEntry {
             backend: VIRTUAL.to_string(),
@@ -186,19 +189,6 @@ fn model_ids(definition: &VirtualModelConfig) -> Vec<&str> {
     }
     ids.extend(definition.advisor.as_ref().map(|advisor| advisor.model.as_str()));
     ids
-}
-
-/// A backend without its own key inherits the one from `[llm]`. With several
-/// providers in play, that sends one provider's key to another.
-fn warn_about_inherited_key(config: &Config, id: &str) {
-    let inherits = config.backends.iter().any(|backend| {
-        id.split_once('/').is_some_and(|(name, _)| name == backend.name)
-            && backend.api_key.is_none()
-            && backend.base_url != config.llm.base_url
-    });
-    if inherits && config.llm.api_key.is_some() {
-        tracing::warn!(model = id, "backend has no api_key and is sent the one from [llm]; set api_key = \"\" to prevent it");
-    }
 }
 
 async fn probe_backend(llm: &LlmConfig) -> Result<Vec<String>> {

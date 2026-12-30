@@ -145,9 +145,26 @@ pub struct AssistantTurn {
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: Option<String>,
     pub usage: Option<Usage>,
+    /// The connection closed before the endpoint said the answer was complete.
+    pub interrupted: bool,
 }
 
 impl AssistantTurn {
+    /// The history message for an answer that was cut short.
+    ///
+    /// Calls it announced are dropped: their arguments may be incomplete, they
+    /// never run, and a call without a result makes strict endpoints reject
+    /// every later request.
+    pub fn into_cut_short_message(mut self, keep_reasoning: bool) -> Message {
+        if !self.tool_calls.is_empty() {
+            self.tool_calls.clear();
+            self.content.push_str("\n[harness: a tool call was cut off and did not run]");
+        } else if self.content.trim().is_empty() {
+            self.content = "[harness: the answer was cut off before any text]".into();
+        }
+        self.into_message_with(keep_reasoning)
+    }
+
     /// Converts to a history message, optionally dropping the reasoning text
     /// for endpoints that reject an assistant message carrying it.
     pub fn into_message_with(self, keep_reasoning: bool) -> Message {

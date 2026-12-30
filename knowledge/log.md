@@ -2,6 +2,12 @@
 
 ## 2026-12-30
 
+* **Update**: Fixed the 20 findings of a full review, each with a regression test
+  where one was possible. Main changes: cut-off answers, keys and credentials,
+  what approval prompts show, compaction keeping the task, and resuming with the
+  same model. See [invariants](/invariants.md), [agent](/modules/agent.md),
+  [llm](/modules/llm.md), [tools](/modules/tools.md), [acp](/modules/acp.md) and
+  [config](/modules/config.md).
 * **Create**: Added `.github/workflows/release.yml`: tests and packaging on
   every push to `main` and PR, and a GitHub release with the verified tarball
   and its checksum on a `v*` tag. It reuses `scripts/package.sh` rather than

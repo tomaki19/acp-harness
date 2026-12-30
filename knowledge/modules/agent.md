@@ -6,7 +6,7 @@ resource: src/agent/
 tags: [agent, loop, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T13:35:55Z
+  at: 2026-12-30T17:00:00Z
 ---
 
 # Files
@@ -148,9 +148,10 @@ Per iteration, up to `limits.max_iterations` (default 80):
    After the batch, fetch advice if the turn looks stuck.
 5. Otherwise return with the stop reason.
 
-Finish reasons are handled before tool calls: `length` returns `MaxTokens` and
-`content_filter` returns `Refusal`, both after pushing the partial assistant
-message so the transcript matches what the user saw.
+Finish reasons are handled before tool calls: `length` returns `MaxTokens`,
+`content_filter` returns `Refusal`, and a lost connection returns `Interrupted`.
+All push the partial message through `into_cut_short_message`, which drops the
+unanswered tool calls and adds a note.
 
 ## Batching
 
@@ -203,8 +204,9 @@ See the `context.rs` section below and
 - On cancellation the messages are **restored** and the function returns
   `Cancelled`: cancellation is a turn ending, not a summariser failure, and the
   caller must not report a full context as an error.
-- If the split would leave the history opening on an assistant message, one more
-  turn is dropped, because strict chat templates require a leading user message.
+- The latest user request is put back at the front if it was dropped (or a short
+  "continue" message if there is none), so the task survives and the history opens
+  on a user message.
 
 ## Overflow retry
 
@@ -262,7 +264,8 @@ default 4), bounded by `research.max_branches` (default 4) and
 (`branch_excerpt_chars`, default 1200) from each. A branch that fails is reported
 as a failure, never as a finding of "nothing there". Branch answers that are
 identical after normalisation are folded into a pointer to the first branch, so
-two branches reaching one conclusion do not read as two findings.
+two branches reaching one conclusion do not read as two findings. A branch that
+stopped early is labelled incomplete.
 
 # context.rs
 
@@ -272,15 +275,16 @@ two branches reaching one conclusion do not read as two findings.
 | `estimated_tokens(fixed_overhead)` | character-based estimate plus the fixed overhead |
 | `maybe_compact(state, limits, llm, model, fixed_overhead, summariser, cancel)` | returns `NotNeeded`, `Cancelled`, or `Compacted { dropped, summary_len }` |
 | `SummariserSettings { max_tokens_field, max_tokens, temperature }` | the endpoint's request shape, so the summariser does not hardcode `max_tokens` |
-| `is_context_overflow(&anyhow::Error) -> bool` | broad needle match on the error text |
+| `is_context_overflow(&anyhow::Error) -> bool` | broad needle match on the error text, never for status 429 |
 | `safe_split_index(messages, keep)` | never splits a tool exchange |
 
 # session.rs
 
 `SessionStore` writes `SessionRecord` + `PersistedState` (messages, summary,
-notes, turns, advice calls, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
+notes, turns, advice calls, model, thinking level, cwd) to `$XDG_STATE_HOME/acp-harness/sessions` by default. `save` is
 best-effort (a warning, not a failure), `load` returns the state plus cwd and
-message count, and `list` powers session discovery. Gated by
+message count, and `list` powers session discovery. Files are 0600
+and a folder it creates is 0700. Gated by
 `session.persist` (default true); `initialize` advertises `load_session` with the
 same flag.
 
