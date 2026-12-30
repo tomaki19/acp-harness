@@ -6,10 +6,15 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use acp_harness::Config;
+use acp_harness::agent::decide::{self, Question};
+use acp_harness::agent::roles::DecisionRoles;
+use acp_harness::config::DecisionsConfig;
 use acp_harness::llm::LlmClient;
 use clap::Parser;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +43,11 @@ struct Cli {
     /// Print the effective configuration as TOML, then exit.
     #[arg(long)]
     print_config: bool,
+
+    /// Measure how well and how fast a model makes the decisions of a virtual
+    /// model, then exit. Takes `backend/model`; repeat it to compare models.
+    #[arg(long, value_name = "MODEL_ID")]
+    check_decisions: Vec<String>,
 
     /// Write a commented example config to the default path and exit.
     #[arg(long)]
@@ -102,6 +112,10 @@ fn main() -> ExitCode {
         return runtime.block_on(check_endpoint(config));
     }
 
+    if !cli.check_decisions.is_empty() {
+        return runtime.block_on(check_decisions(&config, &cli.check_decisions));
+    }
+
     let result = runtime.block_on(acp_harness::acp::serve(config));
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -110,6 +124,39 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Scores models on examples with known answers, to pick decision models.
+async fn check_decisions(config: &Config, ids: &[String]) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for id in ids {
+        let Some(roles) = DecisionRoles::resolve(config, &DecisionsConfig::for_model(id)) else {
+            eprintln!("acp-harness: {id:?} is not a usable `backend/model`");
+            code = ExitCode::FAILURE;
+            continue;
+        };
+        // The first request may have to load the model, so it is not scored.
+        let patient = DecisionRoles { timeout: Duration::from_secs(120), ..roles.clone() };
+        let _ = decide::ask(&patient, Question::Difficulty, "Hello", &CancellationToken::new()).await;
+        for question in [Question::Difficulty, Question::Stuck] {
+            match decide::measure(&roles, question).await {
+                Ok(score) => println!(
+                    "{id}: {}: {}/{} correct, {} unusable, median {:.1}s, slowest {:.1}s",
+                    score.question,
+                    score.correct,
+                    score.total,
+                    score.unusable,
+                    score.median.as_secs_f32(),
+                    score.slowest.as_secs_f32(),
+                ),
+                Err(error) => {
+                    println!("{id}: {}: not usable: {error:#}", question.name());
+                    code = ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    code
 }
 
 /// Verifies the endpoint is reachable, the model exists, and tool calling
@@ -169,6 +216,7 @@ async fn check_endpoint(config: Config) -> ExitCode {
         messages: vec![acp_harness::llm::Message::user("Reply with the single word: ready")],
         tools: Vec::new(),
         stream: true,
+        reasoning_effort: None,
         temperature: Some(0.0),
         token_limit: Some(acp_harness::llm::TokenLimit::named(
             &config.llm.max_tokens_field,
@@ -212,6 +260,7 @@ async fn check_endpoint(config: Config) -> ExitCode {
             }),
         )],
         stream: true,
+        reasoning_effort: None,
         temperature: Some(0.0),
         token_limit: Some(acp_harness::llm::TokenLimit::named(
             &config.llm.max_tokens_field,
@@ -400,6 +449,8 @@ max_catalog_bytes = 8192
 # difficulty = "default/a-specialist"
 # stuck = "default/a-specialist"
 # timeout_secs = 10
+# Decisions need no thinking. Set "" if the endpoint refuses the field.
+# reasoning_effort = "none"
 #
 # Asked for advice only. It is sent a short brief, which can contain code.
 # [virtual_models.advisor]

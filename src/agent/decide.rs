@@ -7,15 +7,17 @@
 //! Decisions only steer who works on a task. They never reach the approval
 //! gate, containment, or the sandbox.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use super::context::ConversationState;
 use super::roles::DecisionRoles;
-use super::{EventSink, ModelBinding, advise};
-use crate::llm::{ChatRequest, Message, TokenLimit};
+use super::{EventSink, advise};
+use crate::llm::{ChatRequest, FunctionCall, Message, TokenLimit, ToolCall};
 
 /// Leaves room for a model that thinks before it answers.
 const MAX_ANSWER_TOKENS: u32 = 512;
@@ -87,12 +89,8 @@ pub async fn needs_help(
     if state.decision_failures >= GIVE_UP_AFTER || cancel.is_cancelled() {
         return false;
     }
-    let binding = match question {
-        Question::Difficulty => &roles.difficulty,
-        Question::Stuck => &roles.stuck,
-    };
-    let (name, model) = (question.name(), &binding.model);
-    match ask(binding, question, &situation(state, question), roles.timeout, cancel).await {
+    let (name, model) = (question.name(), &roles.binding(question).model);
+    match ask(roles, question, &situation(state, question), cancel).await {
         Ok(answer) => {
             state.decision_failures = 0;
             sink.reasoning(&format!("[{name}: {answer}, decided by {model}]\n"));
@@ -136,14 +134,14 @@ fn situation(state: &ConversationState, question: Question) -> String {
     }
 }
 
-/// Asks `binding` to decide. An error means there is no usable answer.
+/// Asks the model for this question to decide. An error means there is no usable answer.
 pub async fn ask(
-    binding: &ModelBinding,
+    roles: &DecisionRoles,
     question: Question,
     situation: &str,
-    timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<&'static str> {
+    let (binding, timeout) = (roles.binding(question), roles.timeout);
     let request = ChatRequest {
         model: binding.model.clone(),
         messages: vec![Message::system(question.instruction()), Message::user(situation)],
@@ -151,6 +149,7 @@ pub async fn ask(
         stream: false,
         temperature: Some(binding.llm.temperature.unwrap_or(0.0)),
         token_limit: Some(TokenLimit::named(&binding.llm.max_tokens_field, MAX_ANSWER_TOKENS)),
+        reasoning_effort: roles.reasoning_effort.clone(),
     };
     let turn = tokio::time::timeout(timeout, binding.client.complete_cancellable(&request, cancel))
         .await
@@ -169,12 +168,116 @@ fn parse_answer(text: &str, answers: [&'static str; 2]) -> Option<&'static str> 
     answers.into_iter().find(|answer| word.eq_ignore_ascii_case(answer))
 }
 
+/// How well a model decides, measured on examples with known answers.
+#[derive(Debug)]
+pub struct Score {
+    pub question: &'static str,
+    pub total: usize,
+    pub correct: usize,
+    /// No usable answer in time, or an error.
+    pub unusable: usize,
+    pub median: Duration,
+    pub slowest: Duration,
+}
+
+#[derive(Debug, Deserialize)]
+struct Example {
+    request: String,
+    /// Tool, arguments and result of each step. Only the stuck question has them.
+    #[serde(default)]
+    steps: Vec<[String; 3]>,
+    answer: String,
+}
+
+impl Example {
+    /// The conversation as the harness would hold it at that moment.
+    fn state(&self) -> ConversationState {
+        let mut state = ConversationState::new();
+        state.push(Message::user(self.request.clone()));
+        for [name, arguments, result] in &self.steps {
+            let function = FunctionCall { name: name.clone(), arguments: arguments.clone() };
+            let call = ToolCall { id: "call".into(), kind: "function".into(), function };
+            state.push(Message {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call]),
+                ..Default::default()
+            });
+            state.push(Message::tool_result("call", result.clone()));
+        }
+        state
+    }
+}
+
+fn examples(question: Question) -> Vec<Example> {
+    let mut all: HashMap<String, Vec<Example>> =
+        serde_json::from_str(include_str!("decision_examples.json")).expect("valid examples");
+    all.remove(question.name()).expect("examples for each question")
+}
+
+/// Asks every example, one after another, under the same conditions as in a
+/// session. Like a session, it gives up on a model that keeps failing.
+pub async fn measure(roles: &DecisionRoles, question: Question) -> Result<Score> {
+    let cancel = CancellationToken::new();
+    let (mut correct, mut unusable, mut in_a_row, mut times) = (0, 0, 0, Vec::new());
+    for example in examples(question) {
+        let situation = situation(&example.state(), question);
+        let started = Instant::now();
+        match ask(roles, question, &situation, &cancel).await {
+            Ok(answer) => {
+                correct += usize::from(answer == example.answer);
+                in_a_row = 0;
+            }
+            Err(error) => {
+                unusable += 1;
+                in_a_row += 1;
+                if in_a_row >= GIVE_UP_AFTER {
+                    return Err(error.context(format!("no usable answer {in_a_row} times in a row")));
+                }
+            }
+        }
+        times.push(started.elapsed());
+    }
+    times.sort();
+    Ok(Score {
+        question: question.name(),
+        total: times.len(),
+        correct,
+        unusable,
+        median: times[times.len() / 2],
+        slowest: times[times.len() - 1],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, DecisionsConfig};
     use std::io::{Read, Write};
-    use std::time::Instant;
+
+    #[test]
+    fn the_examples_are_balanced() {
+        for question in [Question::Difficulty, Question::Stuck] {
+            let examples = examples(question);
+            for answer in question.answers() {
+                let count = examples.iter().filter(|example| example.answer == answer).count();
+                assert_eq!(count, 10, "{answer}");
+            }
+            assert_eq!(examples.len(), 20);
+        }
+    }
+
+    #[test]
+    fn a_short_request_is_judged_with_the_answer_before_it() {
+        let mut state = ConversationState::new();
+        for message in
+            [Message::user("OLD"), Message::assistant("REWRITE ALL?"), Message::user("yes")]
+        {
+            state.push(message);
+        }
+        let text = situation(&state, Question::Difficulty);
+        assert!(text.contains("REWRITE ALL?") && text.ends_with("yes"), "{text}");
+        assert!(!text.contains("OLD"), "{text}");
+    }
 
     #[test]
     fn only_a_single_allowed_word_is_an_answer() {
@@ -188,7 +291,7 @@ mod tests {
     }
 
     /// A model whose endpoint sends `reply`, or never answers.
-    fn model(reply: Option<&'static str>) -> ModelBinding {
+    fn model(reply: Option<&'static str>) -> DecisionRoles {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -212,11 +315,13 @@ mod tests {
         });
         let mut config = Config::default();
         config.llm.base_url = format!("http://{addr}/v1");
-        ModelBinding::resolve(&config, "default/m").unwrap()
+        let mut decisions = DecisionsConfig::for_model("default/m");
+        decisions.timeout_secs = 1;
+        DecisionRoles::resolve(&config, &decisions).unwrap()
     }
 
     async fn asked(reply: Option<&'static str>, cancel: &CancellationToken) -> Result<&'static str> {
-        ask(&model(reply), Question::Stuck, "steps", Duration::from_secs(1), cancel).await
+        ask(&model(reply), Question::Stuck, "steps", cancel).await
     }
 
     #[tokio::test]

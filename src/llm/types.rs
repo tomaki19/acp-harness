@@ -114,6 +114,9 @@ pub struct ChatRequest {
     /// cannot be a fixed struct field.
     #[serde(skip_serializing_if = "Option::is_none", flatten)]
     pub token_limit: Option<TokenLimit>,
+    /// How much a model may think first. Only sent for decisions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// The output token limit under its configured wire name.
@@ -556,6 +559,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: Vec::new(),
             stream: true,
+            reasoning_effort: None,
             temperature,
             token_limit: limit,
         }

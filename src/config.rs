@@ -107,10 +107,31 @@ pub struct DecisionsConfig {
     /// A slower answer is ignored, and the work stays local.
     #[serde(default = "default_decision_timeout")]
     pub timeout_secs: u64,
+    /// Sent as `reasoning_effort`. A model that thinks first is too slow for a
+    /// one-word answer. Empty leaves the field out, for endpoints that refuse it.
+    #[serde(default = "default_decision_effort")]
+    pub reasoning_effort: String,
+}
+
+impl DecisionsConfig {
+    /// One model for every decision, and defaults for the rest.
+    pub fn for_model(id: &str) -> Self {
+        Self {
+            model: id.to_string(),
+            difficulty: None,
+            stuck: None,
+            timeout_secs: default_decision_timeout(),
+            reasoning_effort: default_decision_effort(),
+        }
+    }
 }
 
 fn default_decision_timeout() -> u64 {
     10
+}
+
+fn default_decision_effort() -> String {
+    "none".into()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

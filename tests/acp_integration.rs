@@ -712,6 +712,7 @@ fn an_easy_prompt_stays_local() {
     let turn = harness.prompt(&session, "rename a variable");
     assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(small.bodies()[0]["model"], "tiny");
+    assert_eq!(small.bodies()[0]["reasoning_effort"], "none");
     assert!(last_message(&small.bodies()[0]).contains("rename a variable"));
     assert_eq!((local.request_count(), remote.request_count()), (1, 0));
     assert_eq!(shows(&harness, "[difficulty: easy, decided by tiny]"), 1);
@@ -736,11 +737,13 @@ fn an_unclear_decision_stays_local() {
     let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
     let small = answers(&["maybe"]);
     let ws = workspace("unclear");
-    let (mut harness, session) =
-        start_virtual(&local, ws.path(), &decision_config(&local, &remote, &small));
+    let config = decision_config(&local, &remote, &small)
+        .replace("model = \"small/tiny\"\n", "model = \"small/tiny\"\nreasoning_effort = \"\"\n");
+    let (mut harness, session) = start_virtual(&local, ws.path(), &config);
     let turn = harness.prompt(&session, "do it");
     assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
     assert_eq!((small.request_count(), remote.request_count()), (1, 0));
+    assert!(small.bodies()[0].get("reasoning_effort").is_none(), "an empty setting omits it");
 }
 
 #[test]

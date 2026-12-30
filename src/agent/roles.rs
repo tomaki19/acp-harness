@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use super::ModelBinding;
-use crate::config::{AdvisorConfig, Config, VirtualModelConfig};
+use super::decide::Question;
+use crate::config::{AdvisorConfig, Config, DecisionsConfig, VirtualModelConfig};
 
 #[derive(Clone)]
 pub struct Roles {
@@ -29,6 +30,31 @@ pub struct DecisionRoles {
     pub difficulty: ModelBinding,
     pub stuck: ModelBinding,
     pub timeout: Duration,
+    /// Sent as `reasoning_effort`, if set.
+    pub reasoning_effort: Option<String>,
+}
+
+impl DecisionRoles {
+    /// `None` when one of the models cannot be used.
+    pub fn resolve(config: &Config, decisions: &DecisionsConfig) -> Option<Self> {
+        let of = |id: &Option<String>| {
+            ModelBinding::resolve(config, id.as_ref().unwrap_or(&decisions.model))
+        };
+        let effort = &decisions.reasoning_effort;
+        Some(Self {
+            difficulty: of(&decisions.difficulty)?,
+            stuck: of(&decisions.stuck)?,
+            timeout: Duration::from_secs(decisions.timeout_secs.max(1)),
+            reasoning_effort: (!effort.is_empty()).then(|| effort.clone()),
+        })
+    }
+
+    pub fn binding(&self, question: Question) -> &ModelBinding {
+        match question {
+            Question::Difficulty => &self.difficulty,
+            Question::Stuck => &self.stuck,
+        }
+    }
 }
 
 /// The model asked for help, and how often it may be asked.
@@ -63,14 +89,7 @@ impl Roles {
         let or_driver = |id: &Option<String>| bind(id.as_ref().unwrap_or(&definition.driver));
 
         let decisions = match &definition.decisions {
-            Some(decisions) => {
-                let of = |id: &Option<String>| bind(id.as_ref().unwrap_or(&decisions.model));
-                Some(DecisionRoles {
-                    difficulty: of(&decisions.difficulty)?,
-                    stuck: of(&decisions.stuck)?,
-                    timeout: Duration::from_secs(decisions.timeout_secs.max(1)),
-                })
-            }
+            Some(decisions) => Some(DecisionRoles::resolve(config, decisions)?),
             None => None,
         };
         let advisor = match &definition.advisor {

@@ -78,6 +78,7 @@ pub async fn consult(
         ],
         tools: Vec::new(),
         stream: true,
+        reasoning_effort: None,
         temperature: binding.llm.temperature,
         token_limit: binding
             .llm

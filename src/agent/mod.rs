@@ -731,6 +731,7 @@ impl Agent {
             messages: assemble(state, registry, instructions),
             tools,
             stream: true,
+            reasoning_effort: None,
             temperature: binding.llm.temperature,
             token_limit: binding
                 .llm

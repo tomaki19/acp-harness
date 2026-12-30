@@ -239,6 +239,7 @@ async fn summarise(
         ],
         tools: Vec::new(),
         stream: false,
+        reasoning_effort: None,
         // The summariser talks to the same endpoint as the agent, so it must
         // respect the same request shape. Hardcoding `max_tokens` here meant
         // every endpoint that requires `max_completion_tokens` silently fell
