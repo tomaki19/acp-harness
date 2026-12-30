@@ -4,7 +4,9 @@ title: acp module
 description: The ACP server adapter — sessions, prompt handling, permission requests, streaming updates, and session load.
 resource: src/acp/mod.rs
 tags: [acp, protocol, module]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T17:49:17Z
 ---
 
 # Purpose

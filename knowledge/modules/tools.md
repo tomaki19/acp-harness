@@ -4,7 +4,9 @@ title: tools module
 description: The tool registry and every tool's contract — filesystem, console, browser — plus the approval gate and output clamping.
 resource: src/tools/
 tags: [tools, module, safety]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Files
@@ -28,6 +30,7 @@ timestamp: 2026-12-29T17:49:17Z
 | `remove_path` | unlink or recursive delete | yes |
 | `run_command` | shell inside the sandbox | yes |
 | `fetch_url` | HTTP GET reduced to text | only under `always` |
+| `skill` | read a skill or its bundled files, paged; offered only when a skill exists | only under `always` |
 | `update_notes` | handled by the agent, not the registry | no |
 | `task` | subagent, handled by the agent | no |
 | `delegate` | ACP peer, handled by the agent | no |

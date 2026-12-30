@@ -4,7 +4,9 @@ title: acp-harness
 description: A local, sandboxed AI agent harness in Rust that speaks ACP, talks any OpenAI-compatible endpoint, and implements the eight agent shapes.
 resource: https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended
 tags: [overview, rust, acp, agent-harness]
-timestamp: 2026-12-29T16:59:55Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # What it is
@@ -61,6 +63,9 @@ cargo build
 Config lives at `$XDG_CONFIG_HOME/acp-harness/config.toml` unless `--config`
 (or `HARNESS_CONFIG`) says otherwise. Every knob is documented in
 [config](/modules/config.md).
+
+It follows the project's `AGENTS.md` files and offers agent skills to the model;
+see [agent module](/modules/agent.md#project-instructions).
 
 # What it is not
 

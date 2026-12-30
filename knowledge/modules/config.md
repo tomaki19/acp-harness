@@ -4,7 +4,9 @@ title: config module
 description: Every configuration knob, its default, and why the default is what it is.
 resource: src/config.rs
 tags: [config, module, defaults]
-timestamp: 2026-12-29T16:59:55Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Loading
@@ -122,6 +124,23 @@ ACP on stdin/stdout.
 | Key | Default | Why |
 |---|---|---|
 | `extra_roots` | empty | Additional writable roots beyond the session `cwd` |
+
+# `instructions`
+
+| Key | Default | Why |
+|---|---|---|
+| `enabled` | `true` | Load `AGENTS.md` files |
+| `file_names` | `["AGENTS.md"]` | First one present in a directory is used |
+| `max_bytes` | 32768 | For all files together; also bounded by an eighth of the context window |
+
+# `skills`
+
+| Key | Default | Why |
+|---|---|---|
+| `enabled` | `true` | Offer skills to the model |
+| `workspace_dirs` | `.agents/skills`, `.claude/skills` | Controlled by the repository; `[]` ignores them |
+| `user_dirs` | `~/.agents/skills` | Absolute or `~/`. The only place outside the workspace the `skill` tool reads |
+| `max_catalog_bytes` | 8192 | Names and descriptions in the prompt |
 
 # Tests
 

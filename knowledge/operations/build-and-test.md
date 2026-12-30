@@ -3,7 +3,9 @@ type: Runbook
 title: Build and test
 description: The commands that build, test, and exercise the harness end to end, including the environment quirk that breaks every build without it.
 tags: [runbook, build, test]
-timestamp: 2026-12-29T18:26:00Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T18:26:00Z
 ---
 
 # The one environment quirk

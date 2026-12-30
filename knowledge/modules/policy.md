@@ -4,7 +4,9 @@ title: policy module
 description: Workspace containment, path resolution, the approval policy, and the command allowlist — the single choke point for filesystem and execution safety.
 resource: src/policy.rs
 tags: [policy, safety, module]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Purpose
@@ -118,6 +120,12 @@ dangling-symlink leaves, unlink resolving the link rather than its target,
 chained and substituted commands, empty allowlists, a path swapped for a symlink
 after approval, creating a new file not counting as a change, and a vanished file
 failing verification.
+
+# Skill folders
+
+The `skill` tool builds a separate `Workspace` rooted at one skill's folder. The
+session's own workspace never gains the user's skill directories as roots, so no
+other tool can reach them. See [invariants](/invariants.md#instructions-and-skills).
 
 # Related
 

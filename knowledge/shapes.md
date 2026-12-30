@@ -4,7 +4,14 @@ title: Eight shapes coverage
 description: How each of Yacine Mahdid's eight agent shapes is implemented in acp-harness, and which source file carries it.
 resource: https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended
 tags: [design, shapes, reference]
-timestamp: 2026-12-29T18:26:00Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T18:26:00Z
+sources:
+  - resource: "https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended"
+    title: "Agent Shapes: From Long-Horizon to Open-Ended \u2014 Yacine Mahdid"
+  - resource: "/architecture.md"
+    title: "Architecture"
 ---
 
 # The eight shapes
@@ -68,8 +75,3 @@ The gaps that remain are listed in [state](/state.md) and
 The harness boundary (the dashed box in the talk) is exactly the `agent` +
 `tools` + `policy` layers. Nothing above it — the ACP client — is part of the
 loop.
-
-# Citations
-
-[1] [Agent Shapes: From Long-Horizon to Open-Ended — Yacine Mahdid](https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended)
-[2] [Architecture](/architecture.md)

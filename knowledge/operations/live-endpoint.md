@@ -3,7 +3,9 @@ type: Runbook
 title: Live endpoint
 description: The local Lemonade server used for end-to-end verification, the models it serves, and how to configure the harness against it.
 tags: [runbook, endpoint, testing]
-timestamp: 2026-12-29T19:25:00Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T19:25:00Z
 ---
 
 # The test endpoint

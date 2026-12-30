@@ -3,7 +3,9 @@ type: Pitfalls
 title: Known pitfalls
 description: Concrete traps that cost real debugging time, with the symptom and the fix for each.
 tags: [pitfalls, debugging, must-read]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T17:49:17Z
 ---
 
 # The ACP permission deadlock

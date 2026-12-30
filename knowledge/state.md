@@ -3,7 +3,9 @@ type: Project State
 title: Current state
 description: Branch, commit, test status, and what remains open, as of the last knowledge-base update.
 tags: [status, handover]
-timestamp: 2026-12-29T19:45:00Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Where the work stands
@@ -11,10 +13,9 @@ timestamp: 2026-12-29T19:45:00Z
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest commit | `ad8964b` — "Detect models from all configured backends and expose them over ACP" |
-| Before that | `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Uncommitted | nothing except a pre-existing, unrelated `.ignore` from the `graft` tooling |
-| Tests | 116 unit + 5 integration, 0 failing |
+| Latest feature commit | `fceb946` — "Support AGENTS.md project instructions and agent skills" |
+| Before that | `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
+| Tests | 133 unit + 9 integration, 0 failing |
 | Clippy | three pre-existing warnings (8-arg `execute_call`, complex `Pin` type, field reassignment in `llm/client.rs`) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
@@ -24,6 +25,8 @@ review findings — 18 of them — were all addressed in `e823033` and `ea751cc`
 Model detection across backends, advertised to clients as a session config
 option, is `ad8964b`; see [agent module](/modules/agent.md#model-selection) and
 [config module](/modules/config.md#backends).
+`AGENTS.md` files and agent skills are supported since `fceb946`; see
+[agent module](/modules/agent.md#project-instructions).
 
 # What the review changed
 
@@ -91,7 +94,7 @@ duplicate branch answers. The honest limits that remain:
   and the reason the SSRF guard and workspace roots carry weight.
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is four scenarios**, not exhaustive: no two concurrent
+- **Integration coverage is nine scenarios**, not exhaustive: no two concurrent
   sessions yet, and no image or audio prompt path. Extending
   `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 

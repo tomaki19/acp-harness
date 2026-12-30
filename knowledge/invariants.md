@@ -3,7 +3,9 @@ type: Invariants
 title: Invariants
 description: Constraints that must hold. Each one exists because breaking it produced a real bug that was already fixed once.
 tags: [invariants, safety, must-read]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Why this file exists
@@ -53,6 +55,22 @@ filesystem access path that bypasses it.
   file, waits for approval, then writes. An editor saving in place keeps the
   inode, so identity alone would pass. The content is re-read after approval and
   the edit is refused if it moved.
+
+# Instructions and skills
+
+**Text from a repository steers the model and never grants anything.** No
+approval, containment, or sandbox decision may read `AGENTS.md` or a skill.
+
+- `AGENTS.md` resolves through `Workspace`, and a link must keep the extension:
+  `AGENTS.md -> .env` would otherwise send a secret to the endpoint unasked.
+- Only as much of `AGENTS.md` is read as fits the limit. It is loaded without any
+  tool call, so a huge file in a clone would otherwise exhaust memory.
+- Files under `SKIP_DIRS` are never instructions. Reading a dependency must not
+  put its author's text in the system prompt.
+- The `skill` tool is the one tool that reads outside the workspace. It uses a
+  `Workspace` rooted at the skill's folder and refuses if that folder no longer
+  resolves to itself, since it may have been swapped for a link.
+- User skills win name clashes, so a repository cannot replace one.
 
 # Approval
 

@@ -4,7 +4,9 @@ title: llm module
 description: The OpenAI chat-completions client — SSE streaming, retries, cancellation, and the endpoint quirks each model family demands.
 resource: src/llm/
 tags: [llm, openai, module, http]
-timestamp: 2026-12-29T17:49:17Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T17:49:17Z
 ---
 
 # Files

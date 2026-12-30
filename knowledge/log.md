@@ -1,5 +1,22 @@
 # Update Log
 
+## 2026-12-30
+
+* **Create**: Added `AGENTS.md` support (`agent/instructions.rs`) and agent
+  skills (`agent/skills.rs`, the `skill` tool). Documented in
+  [agent](/modules/agent.md#project-instructions), [tools](/modules/tools.md),
+  [config](/modules/config.md), [policy](/modules/policy.md),
+  [architecture](/architecture.md) and [invariants](/invariants.md).
+* **Update**: Recorded the two open choices behind them in
+  [open questions](/operations/open-questions.md).
+* **Update**: An independent review of the change found no containment or approval
+  escape. Fixed: subagents not inheriting nested instructions, a huge `AGENTS.md`
+  being read whole, and empty blocks once the size limit was reached.
+* **Update**: Committed the above as `fceb946`.
+* **Update**: Migrated the bundle from OKF v0.1 to v0.3. Pages not edited since
+  are marked `generated.by: process:okf-migrate`, as their author was not recorded.
+* **Update**: Separated log entries that had run together on one line.
+
 ## 2026-12-29
 
 * **Create**: Established the knowledge bundle for `acp-harness`: the project
@@ -19,15 +36,19 @@
   [pitfalls](/pitfalls.md) and [build and test](/operations/build-and-test.md).
 * **Update**: Refreshed [state](/state.md), the module references, and
   [open questions](/operations/open-questions.md) to match the fixed code:
-  110 tests passing, one pre-existing clippy warning, live ACP turn verified.* **Create**: Added `tests/acp_integration.rs` — a hermetic integration suite
+  110 tests passing, one pre-existing clippy warning, live ACP turn verified.
+* **Create**: Added `tests/acp_integration.rs` — a hermetic integration suite
   that drives the real binary over ACP stdio against a scripted endpoint,
   covering approval, cancel, replay, and overflow recovery.
 * **Update**: `research` now folds duplicate branch answers; noted in
-  [shapes](/shapes.md) and [agent](/modules/agent.md).* **Create**: Added `scripts/package.sh` and its runbook: a release build packaged
+  [shapes](/shapes.md) and [agent](/modules/agent.md).
+* **Create**: Added `scripts/package.sh` and its runbook: a release build packaged
   as a versioned, sha256-stamped .tar.gz with an install script, verified by
-  installing to a scratch prefix.* **Update**: Recorded the machine-local installation: `~/.local/bin/acp-harness`,
+  installing to a scratch prefix.
+* **Update**: Recorded the machine-local installation: `~/.local/bin/acp-harness`,
   the Lemonade default profile, and a Mistral profile whose API key is a
-  placeholder for the user to fill.* **Update**: Registered the harness in Paseo as two providers and made it
+  placeholder for the user to fill.
+* **Update**: Registered the harness in Paseo as two providers and made it
   tolerate `session/set_model` and `session/set_mode`, which newer clients send
   at launch.
 * **Create**: Added multi-backend model detection (`agent/models.rs`) in

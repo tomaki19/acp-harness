@@ -1,3 +1,9 @@
+---
+okf_version: "0.3"
+title: acp-harness
+description: Project knowledge for acp-harness, a sandboxed ACP agent harness in Rust.
+---
+
 # Start here
 
 * [Project overview](/overview.md) - What acp-harness is, what it is built on, and how to run it in one page.
@@ -16,7 +22,7 @@
 # Module reference
 
 * [acp module](/modules/acp.md) - The ACP server: sessions, prompts, permission requests, streaming updates.
-* [agent module](/modules/agent.md) - The turn loop, compaction, notes, delegation, and research fan-out.
+* [agent module](/modules/agent.md) - The turn loop, `AGENTS.md` and skills, compaction, notes, delegation, and research fan-out.
 * [llm module](/modules/llm.md) - The OpenAI-protocol client, streaming, retries, cancellation, and endpoint quirks.
 * [tools module](/modules/tools.md) - Tool registry, approval gate, output clamping, and every tool's contract.
 * [policy module](/modules/policy.md) - Workspace containment, path resolution, approval policy, and the command allowlist.

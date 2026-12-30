@@ -3,7 +3,9 @@ type: Open Questions
 title: Open questions
 description: Unresolved decisions and weak spots that a future contributor should look at before adding features.
 tags: [open-questions, roadmap]
-timestamp: 2026-12-29T18:26:00Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Security
@@ -25,6 +27,10 @@ instruction can read anything inside the workspace and fetch outward without a
 prompt. `approval = "always"` closes it at a real usability cost. Worth revisiting
 whether fetches should be gated by default while reads stay free.
 
+**`AGENTS.md` loads without approval, even under `always`.** It is treated as part
+of opening the project, but its text comes from the repository. A trust prompt
+the first time a workspace is opened would be the stricter alternative.
+
 # Context and long-horizon behaviour
 
 **Token estimation is character-based.** It now includes the system prompt and
@@ -38,6 +44,10 @@ re-injecting everything each turn.
 **Compaction keeps no provenance.** After compaction the model knows the summary
 but cannot tell which turn each fact came from. An index of "summary came from
 messages 1-40" would let a later turn ask for detail.
+
+**Shell commands do not trigger nested instructions.** `cat docs/x` leaves
+`docs/AGENTS.md` unloaded, because only the `cwd` argument is checked. The model
+usually touches the same files through the file tools as well.
 
 # Orchestration
 
@@ -74,7 +84,9 @@ cancellation arriving while the user is deciding — is worth a dedicated test.
 real binary over ACP stdio against a scripted OpenAI-protocol endpoint
 (`tests/common/mod.rs`), hermetically. Covered: a full prompt → tool call →
 permission → file → second turn round trip; cancel mid-command; `session/load`
-replay in a fresh process; and overflow → forced compaction → retry, asserting
+replay in a fresh process; nested `AGENTS.md` loading and its survival across a
+restart; instructions and skills inside `task` and `research`; loading a user
+skill; and overflow → forced compaction → retry, asserting
 the summariser request went out non-streaming. Every blocking bug so far was a
 wiring bug, which is exactly what this suite exercises.
 

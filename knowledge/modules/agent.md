@@ -1,10 +1,12 @@
 ---
 type: Module Reference
 title: agent module
-description: The turn loop — model calls, tool dispatch, context compaction, notes, subagent delegation, peer delegation, and research fan-out.
+description: The turn loop — model calls, tool dispatch, project instructions, skills, context compaction, notes, subagent delegation, peer delegation, and research fan-out.
 resource: src/agent/
 tags: [agent, loop, module]
-timestamp: 2026-12-29T18:26:00Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # Files
@@ -13,6 +15,8 @@ timestamp: 2026-12-29T18:26:00Z
 |---|---|
 | `agent/mod.rs` | `Agent`, `run_turn`, `drive`, tool-call dispatch, subagents, peers, research |
 | `agent/context.rs` | `ConversationState`, token estimation, `maybe_compact`, `is_context_overflow` |
+| `agent/instructions.rs` | `ProjectInstructions` — `AGENTS.md` loading, root and nested |
+| `agent/skills.rs` | `SkillCatalog` — skill discovery and the `skill` tool |
 | `agent/models.rs` | `ModelCatalog` — detection of every model the configured backends serve |
 | `agent/prompt.rs` | The system prompt, assembled per turn |
 | `agent/session.rs` | `SessionStore` — on-disk transcripts |
@@ -56,6 +60,30 @@ built once per process:
 `ModelBinding` is self-contained and `Clone` (reqwest clients are `Arc`
 inside), so research branches and subagents take owned copies instead of
 borrowing the orchestrator.
+
+# Project instructions
+
+`ProjectInstructions::load` runs at the start of `drive_inner`, not in
+`run_turn`, so it also covers subagents and research branches. They
+start with the directories the parent has found. What they find themselves is not
+handed back: the parent loads a directory's file when it works there. After every
+tool call, `discover` looks for files between the workspace root and the path
+the call touched. Directories found that way are kept in
+`ConversationState::instruction_dirs` and persisted, then re-validated on load.
+
+Only paths passed to a tool count: `path` for the file tools and `cwd` for
+`run_command`. A path inside a shell command line is not parsed.
+
+Rendered text goes into the system prompt, so compaction cannot drop it, and
+`system_message` is used both to measure and to send it. Files are re-read each
+turn; an edit made mid-turn applies from the next one.
+
+# Skills
+
+`SkillCatalog::discover` runs once per turn in `ToolRegistry::new`; subagents
+share the result. Only names and descriptions enter the prompt. `load` opens
+files through a `Workspace` rooted at the skill's own folder. The frontmatter
+reader handles top-level strings only; it is not a YAML parser.
 
 # The loop
 

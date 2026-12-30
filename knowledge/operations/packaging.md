@@ -3,7 +3,9 @@ type: Runbook
 title: Packaging and installation
 description: How to build the distributable .tar.gz, what it contains, how it is verified, and how to install it.
 tags: [runbook, packaging, deploy]
-timestamp: 2026-12-29T18:26:00Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T18:26:00Z
 ---
 
 # Building the package

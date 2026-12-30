@@ -3,7 +3,9 @@ type: Architecture
 title: Architecture and call flow
 description: How a prompt travels from an ACP client through the agent loop, the LLM client, and the tool registry, and back.
 tags: [architecture, flow, acp]
-timestamp: 2026-12-29T16:59:55Z
+generated:
+  by: claude-code/opus-5.6
+  at: 2026-12-30T12:59:49Z
 ---
 
 # The layer stack
@@ -11,7 +13,7 @@ timestamp: 2026-12-29T16:59:55Z
 | Layer | File | Knows about ACP? | Knows about HTTP? |
 |---|---|---|---|
 | `acp` | `src/acp/mod.rs` | yes | no |
-| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs` | no | no |
+| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs` | no | no |
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `browser.rs` | no | only in `fetch_url` |
 | `policy` | `src/policy.rs` | no | no |
@@ -27,6 +29,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
 2  acp: extract_text(blocks)              → one string
 3  acp: connection.spawn(turn)            → handler returns immediately
 4  agent: run_turn(cwd, text, cancel, sink, approver)
+     load AGENTS.md files              → part of the system prompt
 5     loop up to limits.max_iterations:
        a context::maybe_compact(...)      → summarise old messages if over budget
        b build_request(state, tools)      → ChatRequest
@@ -38,6 +41,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
              gate(action, ...)            → approver.approve → ACP permission request
              perform the operation
            push results as role=tool messages
+           a path in a new directory    → load its AGENTS.md, if any
        f else: return StopReason::EndTurn
 6  acp: session/prompt response {stopReason}
 7  agent/session.rs: persist the transcript (the continual-harness shape)
@@ -78,7 +82,7 @@ refuses the action rather than hanging the turn forever.
   completions) and one client. A trait would add a type parameter to everything
   for a second implementation that does not exist.
 - **No plugin system for tools.** Adding a tool is a `match` arm and a
-  `ToolDefinition`; a registry abstraction would not pay for itself at twelve
+  `ToolDefinition`; a registry abstraction would not pay for itself at thirteen
   tools.
 - **No filesystem abstraction.** Tools call `tokio::fs` directly through
   `Workspace` helpers. When directory-handle access lands, it replaces the

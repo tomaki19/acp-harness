@@ -3,7 +3,9 @@ type: Runbook
 title: Review process
 description: How to commission an independent review from a Claude agent through Paseo, and how to collect its findings when the output is long.
 tags: [runbook, review, process]
-timestamp: 2026-12-29T16:59:55Z
+generated:
+  by: process:okf-migrate
+  at: 2026-12-29T16:59:55Z
 ---
 
 # Why review with a separate agent
