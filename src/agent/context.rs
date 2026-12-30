@@ -22,6 +22,9 @@ pub struct ConversationState {
     pub notes: Option<String>,
     /// Rolling summary of messages that were compacted away.
     pub summary: Option<String>,
+    /// Subdirectories whose project instructions are in force, so they still
+    /// apply on later turns and after compaction.
+    pub instruction_dirs: Vec<std::path::PathBuf>,
     /// Number of prompt turns served, for diagnostics.
     pub turns: usize,
 }

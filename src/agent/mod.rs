@@ -1,9 +1,11 @@
 //! The agent loop: model turn, tool execution, context upkeep.
 
 pub mod context;
+pub mod instructions;
 pub mod models;
 pub mod prompt;
 pub mod session;
+pub mod skills;
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimi
 use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 
 use self::context::{Compaction, ConversationState, maybe_compact};
+use self::instructions::ProjectInstructions;
 use self::models::ModelCatalog;
 
 /// How many tokens the summariser may use when the configuration does not say.
@@ -237,6 +240,10 @@ impl Agent {
         let limits = &self.config.limits;
         let mut iterations = 0usize;
         let mut last_text = String::new();
+        // Loaded here rather than by the caller, so subagents and research
+        // branches follow the same instructions as the top level.
+        let mut instructions =
+            ProjectInstructions::load(registry.workspace(), &self.config, &state.instruction_dirs);
 
         loop {
             if cancel.is_cancelled() {
@@ -264,14 +271,8 @@ impl Agent {
             // are counted too: they are sent on every request and are not part
             // of the message list.
             let tools = registry.definitions();
-            let overhead = crate::llm::Message::system(
-                prompt::system_prompt(
-                    registry.workspace().primary(),
-                    state.notes.as_deref(),
-                    state.summary.as_deref(),
-                ),
-            )
-            .estimated_tokens()
+            let overhead = system_message(state, registry, &instructions)
+                .estimated_tokens()
                 + serde_json::to_string(&tools).map(|json| json.len() / 4).unwrap_or(0);
 
             // The summariser is a chat completion like any other: it must use
@@ -304,7 +305,7 @@ impl Agent {
                 }
             }
 
-            let request = self.build_request(binding, state, registry, tools);
+            let request = self.build_request(binding, state, registry, &instructions, tools);
 
             // The client has already seen these deltas. A retry after this point
             // would replay them, so overflow recovery is only safe while nothing
@@ -359,7 +360,13 @@ impl Agent {
                 {
                     Ok(Compaction::Compacted { dropped, summary_len }) => {
                         sink.compacted(dropped, summary_len);
-                        let retry = self.build_request(binding, state, registry, registry.definitions());
+                        let retry = self.build_request(
+                            binding,
+                            state,
+                            registry,
+                            &instructions,
+                            registry.definitions(),
+                        );
                         streamed = binding
                             .client
                             .stream(&retry, cancel, &mut |event| match event {
@@ -464,11 +471,24 @@ impl Agent {
                     .await;
                 sink.tool_finished(&view, &outcome);
 
-                let body = if outcome.is_error {
+                let mut body = if outcome.is_error {
                     format!("[error] {}", outcome.output)
                 } else {
                     outcome.output
                 };
+                if let Some(path) = instructions::touched_path(&view.name, &view.raw_input) {
+                    let found = instructions.discover(registry.workspace(), path);
+                    if !found.is_empty() {
+                        // A write may be the first contact with a directory,
+                        // so the model is told to check what it just did.
+                        body.push_str(
+                            "\n\n[harness: this directory has its own project instructions, now \
+                             listed in your system prompt. Follow them from here on, and correct this \
+                             step if it does not.]",
+                        );
+                        state.instruction_dirs.extend(found);
+                    }
+                }
                 state.push(Message::tool_result(call.id.clone(), body));
             }
         }
@@ -510,7 +530,10 @@ impl Agent {
                 ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
             }
             "delegate" => self.delegate_to_peer(&args, approver.clone(), cancel).await,
-            "research" => self.fan_out(&args, registry, approver.clone(), cancel, binding).await,
+            "research" => {
+                self.fan_out(&args, registry, approver.clone(), cancel, binding, &state.instruction_dirs)
+                    .await
+            },
             "task" => {
                 let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                     return ToolOutcome::err("missing required argument: prompt");
@@ -521,7 +544,17 @@ impl Agent {
                         self.config.limits.subagent_depth
                     ));
                 }
-                match self.spawn_subagent(prompt, registry, approver, cancel, binding).await {
+                match self
+                    .spawn_subagent(
+                        prompt,
+                        registry,
+                        approver,
+                        cancel,
+                        binding,
+                        &state.instruction_dirs,
+                    )
+                    .await
+                {
                     // A subagent that ran out of budget or was cancelled did
                     // NOT finish. Reporting its partial text as a plain result
                     // is how a harness ends up with fabricated success, so the
@@ -550,6 +583,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         cancel: &'a CancellationToken,
         binding: &'a ModelBinding,
+        instruction_dirs: &'a [std::path::PathBuf],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(String, StopReason)>> + Send + 'a>,
     > {
@@ -562,6 +596,8 @@ impl Agent {
                  Subtask:\n{prompt}"
             );
             let mut sub_state = ConversationState::new();
+            // Rules the parent already found apply from the first step.
+            sub_state.instruction_dirs = instruction_dirs.to_vec();
             sub_state.push(Message::user(brief));
 
             let result = self
@@ -577,11 +613,12 @@ impl Agent {
         binding: &ModelBinding,
         state: &ConversationState,
         registry: &ToolRegistry,
+        instructions: &ProjectInstructions,
         tools: Vec<crate::llm::ToolDefinition>,
     ) -> ChatRequest {
         ChatRequest {
             model: binding.model.clone(),
-            messages: self.assemble(state, registry),
+            messages: assemble(state, registry, instructions),
             tools,
             stream: true,
             temperature: binding.llm.temperature,
@@ -592,8 +629,6 @@ impl Agent {
         }
     }
 
-    /// Builds the message list: system prompt (with notes and summary) then
-    /// history.
     /// Hands a sub-task to a *different* agent over ACP (§ agent-to-agent).
     async fn delegate_to_peer(
         &self,
@@ -657,6 +692,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
         binding: &ModelBinding,
+        instruction_dirs: &[std::path::PathBuf],
     ) -> ToolOutcome {
         let Some(questions) = args.get("questions").and_then(Value::as_array) else {
             return ToolOutcome::err("missing required argument: questions (array of strings)");
@@ -707,6 +743,7 @@ impl Agent {
             // Branches run on the model the session selected; each task takes
             // an owned copy.
             let binding = binding.clone();
+            let instruction_dirs = instruction_dirs.to_vec();
 
             tasks.push(tokio::spawn(async move {
                 let _permit = match gate.acquire_owned().await {
@@ -714,6 +751,7 @@ impl Agent {
                     Err(_) => return (position, question, Err("investigation cancelled".into())),
                 };
                 let mut state = ConversationState::new();
+                state.instruction_dirs = instruction_dirs;
                 state.push(Message::user(brief));
 
                 let outcome = tokio::time::timeout(
@@ -797,21 +835,36 @@ impl Agent {
         ToolOutcome::ok(combined)
     }
 
-    fn assemble(&self, state: &ConversationState, registry: &ToolRegistry) -> Vec<Message> {
-        let system = prompt::system_prompt(
-            registry.workspace().primary(),
-            state.notes.as_deref(),
-            state.summary.as_deref(),
-        );
-        let mut messages = Vec::with_capacity(state.messages.len() + 1);
-        messages.push(Message::system(system));
-        messages.extend(state.messages.iter().cloned());
-        messages
-    }
-
     pub fn limits(&self) -> &Limits {
         &self.config.limits
     }
+}
+
+/// The system prompt as sent, and as measured for compaction.
+fn system_message(
+    state: &ConversationState,
+    registry: &ToolRegistry,
+    instructions: &ProjectInstructions,
+) -> Message {
+    Message::system(prompt::system_prompt(prompt::PromptParts {
+        workspace_root: registry.workspace().primary(),
+        instructions: &instructions.render(registry.workspace()),
+        skills: &registry.skills().render(),
+        notes: state.notes.as_deref(),
+        summary: state.summary.as_deref(),
+    }))
+}
+
+/// Builds the message list: the system prompt, then history.
+fn assemble(
+    state: &ConversationState,
+    registry: &ToolRegistry,
+    instructions: &ProjectInstructions,
+) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(state.messages.len() + 1);
+    messages.push(system_message(state, registry, instructions));
+    messages.extend(state.messages.iter().cloned());
+    messages
 }
 
 /// Runs one research branch to a final answer.
@@ -868,7 +921,7 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
         .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));
     let name = call.function.name.clone();
     let category = match name.as_str() {
-        "read_file" | "list_dir" => ToolCategory::Read,
+        "read_file" | "list_dir" | "skill" => ToolCategory::Read,
         "write_file" | "edit_file" | "remove_path" => ToolCategory::Edit,
         "run_command" => ToolCategory::Execute,
         "search_files" => ToolCategory::Search,
@@ -894,6 +947,10 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
         "run_command" => format!("Run {target}"),
         "fetch_url" => format!("Fetch {target}"),
         "update_notes" => "Update notes".to_string(),
+        "skill" => format!(
+            "Load skill {}",
+            raw_input.get("name").and_then(Value::as_str).unwrap_or_default()
+        ),
         "task" => "Delegate subtask".to_string(),
         other => other.to_string(),
     };

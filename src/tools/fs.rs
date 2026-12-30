@@ -9,7 +9,7 @@ use super::ToolOutcome;
 use crate::policy::Workspace;
 
 /// Directories that are never worth walking.
-const SKIP_DIRS: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "build"];
+pub(crate) const SKIP_DIRS: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "build"];
 
 pub async fn read_file(workspace: &Workspace, args: &Value) -> ToolOutcome {
     let Some(path) = args.get("path").and_then(Value::as_str) else {

@@ -23,6 +23,8 @@ pub struct Config {
     pub console: ConsoleConfig,
     pub browser: BrowserConfig,
     pub workspace: WorkspaceConfig,
+    pub instructions: InstructionsConfig,
+    pub skills: SkillsConfig,
 }
 
 /// One additional backend models are detected from.
@@ -311,6 +313,50 @@ impl Default for ResearchConfig {
 pub struct WorkspaceConfig {
     /// Extra roots that tools may touch beyond the session cwd.
     pub extra_roots: Vec<PathBuf>,
+}
+
+/// Project instructions read from the workspace (`AGENTS.md`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstructionsConfig {
+    pub enabled: bool,
+    /// Names looked for in each directory; the first one present is used.
+    pub file_names: Vec<String>,
+    /// Most bytes all loaded files may add to the system prompt together.
+    /// Also bounded by an eighth of the context window.
+    pub max_bytes: usize,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self { enabled: true, file_names: vec!["AGENTS.md".into()], max_bytes: 32 * 1024 }
+    }
+}
+
+/// Agent skills: folders with a `SKILL.md`, loaded on demand.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    /// Directories inside the workspace. A cloned repository controls these;
+    /// set to `[]` to use only your own skills.
+    pub workspace_dirs: Vec<PathBuf>,
+    /// Your own skill directories, absolute or starting with `~/`. The only
+    /// host paths outside the workspace the `skill` tool can read.
+    pub user_dirs: Vec<PathBuf>,
+    /// Most bytes of names and descriptions put in the system prompt.
+    pub max_catalog_bytes: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            workspace_dirs: vec![".agents/skills".into(), ".claude/skills".into()],
+            user_dirs: vec!["~/.agents/skills".into()],
+            max_catalog_bytes: 8 * 1024,
+        }
+    }
 }
 
 impl Config {

@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::skills::SkillCatalog;
 use crate::config::{ApprovalPolicy, Config};
 use crate::llm::ToolDefinition;
 use crate::policy::{Action, Workspace, command_allowlisted, needs_approval};
@@ -123,6 +124,8 @@ pub struct ToolRegistry {
     config: Arc<Config>,
     approver: Arc<dyn Approver>,
     http: reqwest::Client,
+    /// Skills found when the turn started, shared with subagents.
+    skills: Arc<SkillCatalog>,
     /// Nesting level of the agent using this registry. 0 is the top level.
     depth: usize,
     /// Session this registry belongs to, so the agent loop can persist state
@@ -153,11 +156,13 @@ impl ToolRegistry {
             }))
             .no_proxy()
             .build()?;
+        let skills = Arc::new(SkillCatalog::discover(&workspace, &config.skills));
         Ok(Self {
             workspace,
             config,
             approver,
             http,
+            skills,
             depth,
             session_id: session_id.into(),
         })
@@ -178,13 +183,19 @@ impl ToolRegistry {
     /// Subagents share the session id but never persist: their transcript is
     /// an implementation detail, and writing it would race the parent's save.
     pub fn for_subagent(&self) -> Result<Self> {
-        Self::new(
-            self.workspace.clone(),
-            self.config.clone(),
-            self.approver.clone(),
-            self.depth + 1,
-            self.session_id.clone(),
-        )
+        Ok(Self {
+            workspace: self.workspace.clone(),
+            config: self.config.clone(),
+            approver: self.approver.clone(),
+            http: self.http.clone(),
+            skills: self.skills.clone(),
+            depth: self.depth + 1,
+            session_id: self.session_id.clone(),
+        })
+    }
+
+    pub fn skills(&self) -> &SkillCatalog {
+        &self.skills
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -293,6 +304,23 @@ impl ToolRegistry {
                 }),
             ),
         ];
+
+        if !self.skills.is_empty() {
+            tools.push(ToolDefinition::new(
+                "skill",
+                "Load a skill from the Skills list: its instructions, or one of its bundled files. Read-only.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name, exactly as listed." },
+                        "file": { "type": "string", "description": "A bundled file, relative to the skill folder. Omit to load the instructions." },
+                        "offset": { "type": "integer", "description": "0-based line to start at." },
+                        "limit": { "type": "integer", "description": "Maximum number of lines to return." }
+                    },
+                    "required": ["name"]
+                }),
+            ));
+        }
 
         if self.config.browser.enabled {
             tools.push(ToolDefinition::new(
@@ -403,6 +431,7 @@ impl ToolRegistry {
             "fetch_url" => {
                 browser::fetch_url(&self.http, &self.config.browser, args, cancel).await
             }
+            "skill" => self.skills.load(args).await,
             "update_notes" | "task" | "delegate" | "research" => {
                 ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
             }
@@ -674,7 +703,7 @@ impl ToolRegistry {
 }
 
 /// Largest index <= `limit` on a char boundary.
-fn floor_boundary(text: &str, limit: usize) -> usize {
+pub(crate) fn floor_boundary(text: &str, limit: usize) -> usize {
     let mut index = limit.min(text.len());
     while index > 0 && !text.is_char_boundary(index) {
         index -= 1;
@@ -709,6 +738,11 @@ fn read_gate_targets(name: &str, args: &Value) -> Vec<(Action, String)> {
         "search_files" => {
             let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
             vec![(Action::Search, format!("Search for {pattern:?}"))]
+        }
+        "skill" => {
+            let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let file = args.get("file").and_then(Value::as_str).unwrap_or("SKILL.md");
+            vec![(Action::Read, format!("Read {file} of skill {skill}"))]
         }
         "fetch_url" => args
             .get("url")

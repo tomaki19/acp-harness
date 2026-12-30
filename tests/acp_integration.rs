@@ -321,3 +321,150 @@ enabled = false
         "the default mock should not have served the prompt after the switch"
     );
 }
+
+/// The system prompt of the n-th request the endpoint received.
+fn system_prompt_of(mock: &MockOpenAi, request: usize) -> String {
+    let bodies = mock.bodies();
+    let message = &bodies[request]["messages"][0];
+    assert_eq!(message["role"], "system", "{message}");
+    message["content"].as_str().expect("system content").to_string()
+}
+
+fn write(root: &std::path::Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// AGENTS.md reaches the model on the first request, a nested one once its
+/// directory is touched, and both still apply after a restart.
+#[test]
+fn project_instructions_reach_the_model_and_survive_a_restart() {
+    let ws = workspace("instructions");
+    write(ws.path(), "AGENTS.md", "ROOT-RULE");
+    write(ws.path(), "sub/AGENTS.md", "SUB-RULE");
+    write(ws.path(), "sub/code.txt", "code");
+
+    let mock = MockOpenAi::start(
+        vec![
+            StreamStep::ToolCall {
+                name: "read_file".into(),
+                arguments: r#"{"path": "sub/code.txt"}"#.into(),
+            },
+            StreamStep::Text("read it".into()),
+        ],
+        vec![],
+    );
+    let session;
+    {
+        let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+        session = harness.start_session(ws.path());
+        harness.prompt(&session, "read the code");
+    }
+    let first = system_prompt_of(&mock, 0);
+    assert!(first.contains("ROOT-RULE") && !first.contains("SUB-RULE"), "{first}");
+    let second = system_prompt_of(&mock, 1);
+    assert!(second.contains("ROOT-RULE") && second.contains("SUB-RULE"), "{second}");
+
+    let mock = MockOpenAi::start(vec![], vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    harness.start_session(ws.path());
+    let id = harness.request(
+        "session/load",
+        serde_json::json!({ "sessionId": session, "cwd": ws.path(), "mcpServers": [] }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert!(response.get("result").is_some(), "session/load failed: {response}");
+    harness.prompt(&session, "again");
+    let resumed = system_prompt_of(&mock, 0);
+    assert!(resumed.contains("SUB-RULE"), "{resumed}");
+}
+
+/// Rules the parent already found apply to a subagent's very first request,
+/// before it touches the directory itself.
+#[test]
+fn subagents_start_with_the_nested_instructions_the_parent_found() {
+    let ws = workspace("inherited-instructions");
+    write(ws.path(), "sub/AGENTS.md", "SUB-RULE");
+    write(ws.path(), "sub/code.txt", "code");
+    for (tool, arguments) in
+        [("task", r#"{"prompt": "look"}"#), ("research", r#"{"questions": ["look"]}"#)]
+    {
+        let mock = MockOpenAi::start(
+            vec![
+                StreamStep::ToolCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path": "sub/code.txt"}"#.into(),
+                },
+                StreamStep::ToolCall { name: tool.into(), arguments: arguments.into() },
+            ],
+            vec![],
+        );
+        let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+        let session = harness.start_session(ws.path());
+        harness.prompt(&session, "read, then delegate");
+        assert_eq!(mock.request_count(), 4, "{tool}: parent twice, child, parent");
+        let child = system_prompt_of(&mock, 2);
+        assert!(child.contains("SUB-RULE"), "{tool}: {child}");
+    }
+}
+
+/// A subagent runs in a fresh context but under the same project rules.
+#[test]
+fn subagents_follow_project_instructions_and_see_skills() {
+    let ws = workspace("subagent-instructions");
+    write(ws.path(), "AGENTS.md", "ROOT-RULE");
+    write(ws.path(), ".agents/skills/s/SKILL.md", "---\nname: s\ndescription: SKILL-LINE\n---\n");
+    for (tool, arguments) in
+        [("task", r#"{"prompt": "look"}"#), ("research", r#"{"questions": ["look"]}"#)]
+    {
+        let mock = MockOpenAi::start(
+            vec![StreamStep::ToolCall { name: tool.into(), arguments: arguments.into() }],
+            vec![],
+        );
+        let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+        let session = harness.start_session(ws.path());
+        harness.prompt(&session, "delegate");
+        assert_eq!(mock.request_count(), 3, "{tool}: parent, child, parent");
+        let child = system_prompt_of(&mock, 1);
+        assert!(child.contains("ROOT-RULE") && child.contains("SKILL-LINE"), "{tool}: {child}");
+    }
+}
+
+/// A user skill outside the workspace is listed, loads without a permission
+/// prompt, and only its description costs context before that.
+#[test]
+fn a_user_skill_is_listed_and_loaded_on_demand() {
+    let ws = workspace("skills");
+    let user = workspace("user-skills");
+    write(
+        user.path(),
+        "greet/SKILL.md",
+        "---\nname: greet\ndescription: Greets people.\n---\nSKILL-BODY\n",
+    );
+    let mock = MockOpenAi::start(
+        vec![StreamStep::ToolCall {
+            name: "skill".into(),
+            arguments: r#"{"name": "greet"}"#.into(),
+        }],
+        vec![],
+    );
+    let config = format!(
+        "{}\n[skills]\nuser_dirs = [{:?}]\n",
+        config_for(&mock, 10, 0.65),
+        user.path().to_str().unwrap()
+    );
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "greet me");
+
+    let prompt = system_prompt_of(&mock, 0);
+    assert!(prompt.contains("- greet: Greets people."), "{prompt}");
+    assert!(!prompt.contains("SKILL-BODY"), "{prompt}");
+    let bodies = mock.bodies();
+    let tools = bodies[0]["tools"].to_string();
+    assert!(tools.contains(r#""name":"skill""#), "{tools}");
+    let result = bodies[1]["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(result.contains("SKILL-BODY"), "{result}");
+    assert_eq!(harness.permissions_answered, 0);
+}

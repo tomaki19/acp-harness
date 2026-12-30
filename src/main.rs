@@ -358,4 +358,24 @@ branch_excerpt_chars = 1200
 [workspace]
 # Additional directories tools may access, beyond the session cwd.
 extra_roots = []
+
+[instructions]
+# Follow the project's AGENTS.md: the one at the workspace root, plus those in
+# subdirectories the agent works in. They guide the model and cannot loosen
+# approvals or the sandbox.
+enabled = true
+# The first name present in a directory is used, e.g. ["AGENTS.md", "CLAUDE.md"].
+file_names = ["AGENTS.md"]
+# Total size limit for all of them together.
+max_bytes = 32768
+
+[skills]
+# Offer skills (folders with a SKILL.md) to the model.
+enabled = true
+# Inside the workspace. A cloned repository controls these; [] ignores them.
+workspace_dirs = [".agents/skills", ".claude/skills"]
+# Your own, absolute or starting with ~/. Yours win when names clash.
+user_dirs = ["~/.agents/skills"]
+# Size limit for the names and descriptions listed in the prompt.
+max_catalog_bytes = 8192
 "#;

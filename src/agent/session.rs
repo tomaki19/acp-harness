@@ -45,6 +45,9 @@ pub struct PersistedState {
     pub messages: Vec<crate::llm::Message>,
     pub notes: Option<String>,
     pub summary: Option<String>,
+    /// Absent from sessions stored before project instructions existed.
+    #[serde(default)]
+    pub instruction_dirs: Vec<PathBuf>,
 }
 
 impl From<&ConversationState> for PersistedState {
@@ -53,6 +56,7 @@ impl From<&ConversationState> for PersistedState {
             messages: state.messages.clone(),
             notes: state.notes.clone(),
             summary: state.summary.clone(),
+            instruction_dirs: state.instruction_dirs.clone(),
         }
     }
 }
@@ -63,6 +67,7 @@ impl From<PersistedState> for ConversationState {
             messages: persisted.messages,
             notes: persisted.notes,
             summary: persisted.summary,
+            instruction_dirs: persisted.instruction_dirs,
             turns: 0,
         }
     }

@@ -1,8 +1,8 @@
 # acp-harness
 
 A local AI agent harness in Rust. It speaks the [Agent Client Protocol][acp], so
-editors and tools such as [Paseo][paseo] can drive it like any other agent, and
-it talks to any OpenAI-protocol chat-completions endpoint, local or remote.
+any ACP-capable editor or tool can drive it like any other agent, and it talks to
+any OpenAI-protocol chat-completions endpoint, local or remote.
 
 The design follows the patterns from Yacine Mahdid's *Agent Shapes: From
 Long-Horizon to Open-Ended*: compaction, externalised context, self-editing
@@ -15,8 +15,8 @@ factor.
 ```sh
 cargo build --release
 
-# Point it at a local OpenAI-compatible server (Lemonade shown here).
-export HARNESS_BASE_URL=http://127.0.0.1:13305/v1
+# Point it at a local OpenAI-compatible server.
+export HARNESS_BASE_URL=http://127.0.0.1:8080/v1
 export HARNESS_MODEL=your-model-name
 
 # Verify endpoint, model, streaming, and tool calling before involving a client.
@@ -31,7 +31,7 @@ rather than the command line, because argv is world-readable:
 
 ```sh
 export HARNESS_BASE_URL=https://api.example.com/v1
-export HARNESS_MODEL=gpt-4o-mini
+export HARNESS_MODEL=your-model-name
 export HARNESS_API_KEY=sk-...
 ```
 
@@ -74,7 +74,7 @@ python3 scripts/acp_smoke.py --keep
 ## Architecture
 
 ```
-client (Paseo, editor)
+ACP client (editor, tool)
         │  ACP v1 over stdio: session/prompt, session/update,
         │  session/request_permission, session/cancel
         ▼
@@ -107,6 +107,32 @@ Two mechanisms keep a long run alive inside a fixed window:
 - **Externalised notes.** The agent maintains its own dense notes via
   `update_notes`. They live outside the message list and are re-injected into
   the system prompt every turn, so compaction cannot lose them.
+
+### Project instructions and skills
+
+**`AGENTS.md`** at the workspace root is added to the system prompt. A file in a
+subdirectory is added once a tool call first touches a path beneath it, and
+stays for the rest of the session; where two conflict, the closest one wins.
+Subagents and research branches start with the files already loaded and pick up
+others as they work. Files under dependency and build directories such as
+`node_modules` are ignored.
+
+**Skills** are folders with a `SKILL.md`. Their names and descriptions are
+listed in the system prompt; the model loads the full text and any bundled file
+through the read-only `skill` tool. They are looked for in `.agents/skills` and
+`.claude/skills` in the workspace, and in `~/.agents/skills`. To add more of
+your own, or to ignore whatever a repository ships:
+
+```toml
+[instructions]
+file_names = ["AGENTS.md", "CLAUDE.md"]   # first one present is used
+# enabled = false
+
+[skills]
+user_dirs = ["~/.agents/skills", "~/.claude/skills"]
+workspace_dirs = []                       # only your own skills
+# enabled = false
+```
 
 ### Persistence (continual harness)
 
@@ -178,6 +204,7 @@ systems fall into.
 | `run_command` | run a shell command |
 | `fetch_url` | read a web page as text |
 | `update_notes` | maintain persistent notes |
+| `skill` | load a skill's instructions or a bundled file |
 | `task` | delegate to a fresh copy of this loop |
 | `delegate` | hand work to a different ACP agent |
 | `research` | parallel fan-out over several questions |
@@ -204,6 +231,12 @@ target.
 The command allowlist is **empty by default**, and allowlisting is strict: any
 shell metacharacter, newline, quote, or backslash disqualifies a command line. A
 prefix match alone is not a safety boundary when the string is handed to `sh`.
+
+**Instructions are not permissions.** `AGENTS.md` and skills steer the model, and
+a cloned repository controls the ones it ships, so treat them like its code.
+They cannot change approvals, containment, or the sandbox, which never read
+them. `AGENTS.md` is loaded without a prompt even under `always`; the `skill`
+tool asks there like any other read.
 
 **Console sandbox.** `run_command` executes inside [bubblewrap][bwrap] with a
 mount plan that is the actual boundary:
@@ -252,7 +285,7 @@ These are real and should not be papered over.
 - **Endpoint quirks are configured, not detected.** `temperature`,
   `max_tokens_field` and `echo_reasoning` exist because model families disagree
   about what they accept; the harness does not probe for the right combination.
-  For an OpenAI reasoning model leave `temperature` unset, set
+  For a reasoning model that rejects these fields, leave `temperature` unset, set
   `max_tokens_field = "max_completion_tokens"`, and consider
   `echo_reasoning = false`.
 - **Estimation, not tokenisation.** Compaction triggers on a character-based
@@ -279,5 +312,4 @@ scripts/package.sh             # release build + installable .tar.gz in dist/
 [MIT](LICENSE)
 
 [acp]: https://agentclientprotocol.com
-[paseo]: https://paseo.sh
 [bwrap]: https://github.com/containers/bubblewrap
