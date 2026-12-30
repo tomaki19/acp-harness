@@ -9,6 +9,7 @@
 # Triggers:
 #   - push of a v* tag            -> tests, package, publish a GitHub release
 #   - push to main / PRs to main  -> tests and package only (no release)
+#   - started by hand             -> the same, or a release if run on a v* tag
 #
 # The release job tolerates re-runs. `gh release create` with assets is not
 # atomic: it creates a draft, uploads, then publishes. A run that dies in that
@@ -23,6 +24,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
