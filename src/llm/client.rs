@@ -45,7 +45,7 @@ impl LlmClient {
 
     fn decorate(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut builder = builder;
-        if let Some(key) = &self.config.api_key {
+        if let Some(key) = self.config.api_key.as_ref().filter(|key| !key.is_empty()) {
             builder = builder.bearer_auth(key);
         }
         for (name, value) in &self.config.extra_headers {

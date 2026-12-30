@@ -16,6 +16,10 @@ pub struct Config {
     /// models from every backend are merged into one selectable list.
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
+    /// Several models offered as one. Empty by default: a single model then
+    /// does everything.
+    #[serde(default)]
+    pub virtual_models: Vec<VirtualModelConfig>,
     pub session: SessionConfig,
     pub delegate: DelegateConfig,
     pub research: ResearchConfig,
@@ -66,6 +70,72 @@ impl BackendConfig {
             ..fallback.clone()
         }
     }
+}
+
+/// Several real models offered to the client as one, each in its own role.
+///
+/// Models are named `backend/model`, as in the model list. A role left out
+/// falls back to the driver.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VirtualModelConfig {
+    /// Selectable as `virtual/<name>`.
+    pub name: String,
+    /// Does the work: every tool call and the final answer.
+    pub driver: String,
+    /// Runs `task` and `research`.
+    pub subagent: Option<String>,
+    /// Writes the summary when context is compacted.
+    pub summariser: Option<String>,
+    /// The driver's context window; falls back to `limits.context_budget`.
+    pub context_budget: Option<usize>,
+    /// Small models that judge when help is needed.
+    pub decisions: Option<DecisionsConfig>,
+    /// The model asked for help. Without it, nothing is ever escalated.
+    pub advisor: Option<AdvisorConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionsConfig {
+    /// Used for every decision without a model of its own.
+    pub model: String,
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    #[serde(default)]
+    pub stuck: Option<String>,
+    /// A slower answer is ignored, and the work stays local.
+    #[serde(default = "default_decision_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_decision_timeout() -> u64 {
+    10
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvisorConfig {
+    pub model: String,
+    #[serde(default = "default_calls_per_turn")]
+    pub max_calls_per_turn: usize,
+    #[serde(default = "default_calls_per_session")]
+    pub max_calls_per_session: usize,
+    /// Most tokens of the conversation one question may send.
+    #[serde(default = "default_advisor_context")]
+    pub max_context_tokens: usize,
+}
+
+fn default_calls_per_turn() -> usize {
+    3
+}
+
+fn default_calls_per_session() -> usize {
+    20
+}
+
+fn default_advisor_context() -> usize {
+    6000
 }
 
 /// An OpenAI-protocol compatible chat completions endpoint.
@@ -428,6 +498,34 @@ impl Config {
         ))
     }
 
+    /// The backend and model name behind a `backend/model` id. `None` when the
+    /// backend is not configured.
+    pub fn split_model_id<'a>(&self, id: &'a str) -> Option<(LlmConfig, &'a str)> {
+        // Only the first slash separates: model names can contain more.
+        let (backend, model) = id.split_once('/')?;
+        if model.is_empty() {
+            return None;
+        }
+        if backend == "default" {
+            return Some((self.llm.clone(), model));
+        }
+        let backend = self.backends.iter().find(|entry| entry.name == backend)?;
+        Some((backend.resolve(&self.llm), model))
+    }
+
+    /// A copy without API keys, for output that gets pasted into issues.
+    pub fn redacted(&self) -> Self {
+        let mut config = self.clone();
+        let keys = std::iter::once(&mut config.llm.api_key)
+            .chain(config.backends.iter_mut().map(|backend| &mut backend.api_key));
+        for key in keys {
+            if key.as_ref().is_some_and(|key| !key.is_empty()) {
+                *key = Some("<redacted>".into());
+            }
+        }
+        config
+    }
+
     /// The chat completions URL derived from `llm.base_url`.
     pub fn completions_url(&self) -> String {
         format!("{}/chat/completions", self.llm.base_url.trim_end_matches('/'))
@@ -484,6 +582,59 @@ mod tests {
             "#,
         );
         assert!(err.is_err());
+    }
+
+    fn with_backend() -> Config {
+        toml::from_str(
+            r#"
+            [llm]
+            api_key = "main-secret"
+            [[backends]]
+            name = "remote"
+            base_url = "http://remote/v1"
+            api_key = "remote-secret"
+            [[virtual_models]]
+            name = "local-first"
+            driver = "default/small"
+            [virtual_models.decisions]
+            model = "default/tiny"
+            [virtual_models.advisor]
+            model = "remote/org/large"
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn virtual_models_parse_with_their_defaults() {
+        let config = with_backend();
+        let model = &config.virtual_models[0];
+        assert_eq!(model.subagent, None);
+        assert_eq!(model.decisions.as_ref().unwrap().timeout_secs, 10);
+        let advisor = model.advisor.as_ref().unwrap();
+        assert_eq!(
+            (advisor.max_calls_per_turn, advisor.max_calls_per_session, advisor.max_context_tokens),
+            (3, 20, 6000)
+        );
+        assert!(Config::default().virtual_models.is_empty());
+    }
+
+    #[test]
+    fn model_ids_split_at_the_first_slash_only() {
+        let config = with_backend();
+        let (llm, model) = config.split_model_id("remote/org/large").unwrap();
+        assert_eq!((llm.base_url.as_str(), model), ("http://remote/v1", "org/large"));
+        assert_eq!(config.split_model_id("default/m").unwrap().1, "m");
+        for bad in ["nope/m", "m", "remote/", ""] {
+            assert!(config.split_model_id(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn redaction_covers_every_backend() {
+        let text = toml::to_string_pretty(&with_backend().redacted()).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(text.matches("<redacted>").count(), 2);
     }
 
     #[test]

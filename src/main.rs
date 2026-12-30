@@ -80,10 +80,7 @@ fn main() -> ExitCode {
 
     if cli.print_config {
         // Never print the secret: this output gets pasted into issues.
-        if config.llm.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
-            config.llm.api_key = Some("<redacted>".into());
-        }
-        match toml::to_string_pretty(&config) {
+        match toml::to_string_pretty(&config.redacted()) {
             Ok(text) => println!("{text}"),
             Err(error) => {
                 eprintln!("acp-harness: rendering config: {error}");
@@ -378,4 +375,36 @@ workspace_dirs = [".agents/skills", ".claude/skills"]
 user_dirs = ["~/.agents/skills"]
 # Size limit for the names and descriptions listed in the prompt.
 max_catalog_bytes = 8192
+
+# Optional: more endpoints, whose models are added to the list.
+# [[backends]]
+# name = "remote"
+# base_url = "https://api.example.com/v1"
+# api_key = "..."
+
+# Optional: several models offered as one, selectable as "virtual/local-first".
+# A local model does the work and asks a stronger one only when needed. Models
+# are named "backend/model"; the [llm] endpoint is the backend "default".
+# [[virtual_models]]
+# name = "local-first"
+# driver = "default/your-local-model"
+# Each falls back to the driver.
+# subagent = "default/your-small-model"
+# summariser = "default/your-small-model"
+# The driver's context window, if it differs from limits.context_budget.
+# context_budget = 131072
+#
+# Small models that judge "is this hard?" and "is this stuck?".
+# [virtual_models.decisions]
+# model = "default/your-small-model"
+# difficulty = "default/a-specialist"
+# stuck = "default/a-specialist"
+# timeout_secs = 10
+#
+# Asked for advice only. It is sent a short brief, which can contain code.
+# [virtual_models.advisor]
+# model = "remote/a-large-model"
+# max_calls_per_turn = 3
+# max_calls_per_session = 20
+# max_context_tokens = 6000
 "#;

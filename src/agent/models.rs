@@ -11,11 +11,14 @@ use std::time::Duration;
 use anyhow::Result;
 use futures_util::future::join_all;
 
-use crate::config::{Config, LlmConfig};
+use crate::config::{Config, LlmConfig, VirtualModelConfig};
 
 /// The detection timeout per backend. A dead endpoint must not hold startup
 /// hostage: after this it is skipped and a warning is logged.
 const DETECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The backend name under which virtual models are listed.
+pub const VIRTUAL: &str = "virtual";
 
 /// One selectable model, as advertised to ACP clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +90,10 @@ pub async fn detect(config: &Config) -> ModelCatalog {
             tracing::warn!(backend = %backend.name, "duplicate backend name; skipping it");
             continue;
         }
+        if backend.name == VIRTUAL && !config.virtual_models.is_empty() {
+            tracing::warn!("the backend name \"virtual\" is reserved for virtual models; skipping it");
+            continue;
+        }
         backends.push((backend.name.clone(), backend.resolve(&config.llm)));
     }
 
@@ -127,8 +134,70 @@ pub async fn detect(config: &Config) -> ModelCatalog {
         });
     }
 
+    let virtual_entries = virtual_entries(config, &entries);
+    entries.extend(virtual_entries);
     entries.sort_by(|a, b| a.value_id.cmp(&b.value_id));
     ModelCatalog { entries, default_value_id }
+}
+
+/// Lists the usable virtual models. An unusable one is skipped with a warning,
+/// like an unreachable backend.
+fn virtual_entries(config: &Config, known: &[ModelEntry]) -> Vec<ModelEntry> {
+    let mut entries: Vec<ModelEntry> = Vec::new();
+    for definition in &config.virtual_models {
+        let name = &definition.name;
+        if name.is_empty() || entries.iter().any(|entry| &entry.model == name) {
+            tracing::warn!(name, "virtual model has no name or a name already used; skipping it");
+            continue;
+        }
+        let roles = model_ids(definition);
+        if let Some(id) = roles.iter().find(|id| config.split_model_id(id).is_none()) {
+            tracing::warn!(name, model = id, "virtual model names no known backend; skipping it");
+            continue;
+        }
+        for id in roles {
+            // Not fatal: some servers do not list every model they serve.
+            if !known.iter().any(|entry| entry.value_id == id) {
+                tracing::warn!(name, model = id, "model is not in its backend's list");
+            }
+            warn_about_inherited_key(config, id);
+        }
+        entries.push(ModelEntry {
+            backend: VIRTUAL.to_string(),
+            model: name.clone(),
+            value_id: format!("{VIRTUAL}/{name}"),
+            label: format!("{name} (virtual)"),
+        });
+    }
+    entries
+}
+
+/// Every model a definition names. The driver is first, and present even when
+/// empty, so that a missing one is caught.
+fn model_ids(definition: &VirtualModelConfig) -> Vec<&str> {
+    let mut ids = vec![definition.driver.as_str()];
+    ids.extend(definition.subagent.as_deref());
+    ids.extend(definition.summariser.as_deref());
+    if let Some(decisions) = &definition.decisions {
+        ids.push(&decisions.model);
+        ids.extend(decisions.difficulty.as_deref());
+        ids.extend(decisions.stuck.as_deref());
+    }
+    ids.extend(definition.advisor.as_ref().map(|advisor| advisor.model.as_str()));
+    ids
+}
+
+/// A backend without its own key inherits the one from `[llm]`. With several
+/// providers in play, that sends one provider's key to another.
+fn warn_about_inherited_key(config: &Config, id: &str) {
+    let inherits = config.backends.iter().any(|backend| {
+        id.split_once('/').is_some_and(|(name, _)| name == backend.name)
+            && backend.api_key.is_none()
+            && backend.base_url != config.llm.base_url
+    });
+    if inherits && config.llm.api_key.is_some() {
+        tracing::warn!(model = id, "backend has no api_key and is sent the one from [llm]; set api_key = \"\" to prevent it");
+    }
 }
 
 async fn probe_backend(llm: &LlmConfig) -> Result<Vec<String>> {
@@ -203,6 +272,34 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort();
         assert_eq!(ids, sorted);
+    }
+
+    #[tokio::test]
+    async fn usable_virtual_models_are_listed_and_the_default_stays() {
+        let mut cfg = config("http://127.0.0.1:1/v1".into(), Vec::new());
+        let define = |name: &str, driver: &str| VirtualModelConfig {
+            name: name.into(),
+            driver: driver.into(),
+            ..VirtualModelConfig::default()
+        };
+        let plain = detect(&cfg).await;
+        cfg.virtual_models = vec![
+            define("good", "default/default-model"),
+            define("good", "default/other"),
+            define("unknown-backend", "nope/m"),
+            define("no-driver", ""),
+            define("", "default/m"),
+            VirtualModelConfig { subagent: Some("nope/m".into()), ..define("bad-role", "default/m") },
+        ];
+        let catalog = detect(&cfg).await;
+        let added: Vec<&str> = catalog
+            .entries
+            .iter()
+            .filter(|entry| !plain.entries.contains(entry))
+            .map(|entry| entry.value_id.as_str())
+            .collect();
+        assert_eq!(added, ["virtual/good"]);
+        assert_eq!(catalog.default_value_id, plain.default_value_id);
     }
 
     #[tokio::test]
