@@ -1,6 +1,7 @@
 //! The agent loop: model turn, tool execution, context upkeep.
 
 pub mod context;
+pub mod decide;
 pub mod instructions;
 pub mod models;
 pub mod prompt;
