@@ -293,6 +293,8 @@ impl Harness {
         let mut child = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
             .env("HARNESS_CONFIG", &config_path)
             .env("HARNESS_LOG", "warn")
+            // Never the sessions of whoever runs the tests.
+            .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
