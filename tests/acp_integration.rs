@@ -468,3 +468,80 @@ fn a_user_skill_is_listed_and_loaded_on_demand() {
     assert!(result.contains("SKILL-BODY"), "{result}");
     assert_eq!(harness.permissions_answered, 0);
 }
+
+// ------------------------------------------------------------ virtual models
+
+/// A config whose virtual model `v` drives on `local` and has `extra` appended
+/// to its definition. The second mock is the backend `remote`.
+fn virtual_config(local: &MockOpenAi, remote: &MockOpenAi, extra: &str) -> String {
+    let base = config_for(local, 10, 0.65).replace("max_iterations = 10", "max_iterations = 30");
+    format!(
+        "{base}\n[[backends]]\nname = \"remote\"\nbase_url = \"{}\"\n\n\
+         [[virtual_models]]\nname = \"v\"\ndriver = \"default/driver-model\"\n{extra}\n",
+        remote.base_url(),
+    )
+}
+
+fn select_model(harness: &mut Harness, session: &str, value: &str) {
+    let id = harness.request(
+        "session/set_config_option",
+        serde_json::json!({ "sessionId": session, "configId": "model", "value": value }),
+    );
+    let response = harness.wait_response(id, Duration::from_secs(30));
+    assert_eq!(response["result"]["configOptions"][0]["currentValue"], value, "{response}");
+}
+
+fn call(name: &str, arguments: &str) -> StreamStep {
+    StreamStep::ToolCall { name: name.into(), arguments: arguments.into() }
+}
+
+#[test]
+fn virtual_model_uses_each_role() {
+    let local = MockOpenAi::start(vec![call("task", r#"{"prompt": "look"}"#)], vec![]);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let ws = workspace("roles");
+    // A tiny window makes the driver's second prompt compact.
+    let config = virtual_config(
+        &local,
+        &remote,
+        "subagent = \"remote/sub-model\"\nsummariser = \"remote/sum-model\"\ncontext_budget = 100",
+    )
+    .replace("keep_recent_messages = 10", "keep_recent_messages = 1");
+    let mut harness = Harness::spawn(&local, ws.path(), &config);
+    let session = harness.start_session(ws.path());
+    select_model(&mut harness, &session, "virtual/v");
+    harness.prompt(&session, "one");
+    harness.prompt(&session, "two");
+
+    assert!(local.bodies().iter().all(|body| body["model"] == "driver-model"));
+    let streaming = |model: &str| -> Vec<bool> {
+        let bodies = remote.bodies();
+        let of_model = bodies.iter().filter(|body| body["model"] == model);
+        of_model.map(|body| body["stream"] == true).collect()
+    };
+    assert_eq!(streaming("sub-model"), [true], "the task ran on the subagent model");
+    let summaries = streaming("sum-model");
+    assert!(!summaries.is_empty() && summaries.iter().all(|s| !s), "{summaries:?}");
+}
+
+/// The feature is optional: with one model configured, nothing about the
+/// requests may change.
+#[test]
+fn requests_are_unchanged_without_virtual_models() {
+    let mock = MockOpenAi::start(vec![call("list_dir", "{}")], vec![]);
+    let ws = workspace("unchanged");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "look");
+
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["messages", "model", "stream", "tools"]);
+        assert_eq!(body["model"], "mock-model");
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools.iter().all(|tool| tool["function"]["name"] != "consult"));
+    }
+}

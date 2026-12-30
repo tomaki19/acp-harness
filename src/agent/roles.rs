@@ -1,0 +1,91 @@
+//! Which model does what.
+//!
+//! A turn runs on [`Roles`]. For a normal model every role is that one model.
+//! A virtual model assigns its own model to some of them, and may add decision
+//! models and an advisor.
+
+use std::time::Duration;
+
+use super::ModelBinding;
+use crate::config::{AdvisorConfig, Config, VirtualModelConfig};
+
+#[derive(Clone)]
+pub struct Roles {
+    /// Makes the tool calls and writes the answer.
+    pub driver: ModelBinding,
+    /// Summarises old messages when context is compacted.
+    pub summariser: ModelBinding,
+    /// Runs `task` and `research`.
+    pub subagent: ModelBinding,
+    /// The driver's context window, in tokens.
+    pub context_budget: usize,
+    pub decisions: Option<DecisionRoles>,
+    pub advisor: Option<AdvisorRole>,
+}
+
+/// The models that judge whether help is needed.
+#[derive(Clone)]
+pub struct DecisionRoles {
+    pub difficulty: ModelBinding,
+    pub stuck: ModelBinding,
+    pub timeout: Duration,
+}
+
+/// The model asked for help, and how often it may be asked.
+#[derive(Clone)]
+pub struct AdvisorRole {
+    pub binding: ModelBinding,
+    pub limits: AdvisorConfig,
+}
+
+impl Roles {
+    /// One model that does everything.
+    pub fn single(binding: ModelBinding, context_budget: usize) -> Self {
+        Self {
+            driver: binding.clone(),
+            summariser: binding.clone(),
+            subagent: binding,
+            context_budget,
+            decisions: None,
+            advisor: None,
+        }
+    }
+
+    /// The roles of a subagent: one model, no decisions, and no advisor, so
+    /// parallel work cannot multiply the calls to it.
+    pub fn for_subagent(&self, context_budget: usize) -> Self {
+        Self::single(self.subagent.clone(), context_budget)
+    }
+
+    /// Resolves a definition. `None` when one of its models cannot be used.
+    pub fn of_virtual(config: &Config, definition: &VirtualModelConfig) -> Option<Self> {
+        let bind = |id: &str| ModelBinding::resolve(config, id);
+        let or_driver = |id: &Option<String>| bind(id.as_ref().unwrap_or(&definition.driver));
+
+        let decisions = match &definition.decisions {
+            Some(decisions) => {
+                let of = |id: &Option<String>| bind(id.as_ref().unwrap_or(&decisions.model));
+                Some(DecisionRoles {
+                    difficulty: of(&decisions.difficulty)?,
+                    stuck: of(&decisions.stuck)?,
+                    timeout: Duration::from_secs(decisions.timeout_secs.max(1)),
+                })
+            }
+            None => None,
+        };
+        let advisor = match &definition.advisor {
+            Some(limits) => {
+                Some(AdvisorRole { binding: bind(&limits.model)?, limits: limits.clone() })
+            }
+            None => None,
+        };
+        Some(Self {
+            driver: bind(&definition.driver)?,
+            summariser: or_driver(&definition.summariser)?,
+            subagent: or_driver(&definition.subagent)?,
+            context_budget: definition.context_budget.unwrap_or(config.limits.context_budget),
+            decisions,
+            advisor,
+        })
+    }
+}

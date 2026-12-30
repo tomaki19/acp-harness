@@ -4,6 +4,7 @@ pub mod context;
 pub mod instructions;
 pub mod models;
 pub mod prompt;
+pub mod roles;
 pub mod session;
 pub mod skills;
 
@@ -20,6 +21,7 @@ use crate::tools::{Approver, ToolOutcome, ToolRegistry};
 use self::context::{Compaction, ConversationState, maybe_compact};
 use self::instructions::ProjectInstructions;
 use self::models::ModelCatalog;
+use self::roles::Roles;
 
 /// How many tokens the summariser may use when the configuration does not say.
 ///
@@ -126,6 +128,20 @@ pub struct ModelBinding {
     pub model: String,
 }
 
+impl ModelBinding {
+    /// Binds a `backend/model` id. `None` when it cannot be used.
+    pub fn resolve(config: &Config, id: &str) -> Option<Self> {
+        let (llm, model) = config.split_model_id(id)?;
+        match LlmClient::new(&llm) {
+            Ok(client) => Some(Self { client, model: model.to_string(), llm }),
+            Err(error) => {
+                tracing::warn!(%error, model = id, "backend client unavailable");
+                None
+            }
+        }
+    }
+}
+
 impl Agent {
     pub fn new(config: Arc<Config>) -> Result<Self> {
         let catalog = ModelCatalog::configured_only(&config);
@@ -181,6 +197,25 @@ impl Agent {
         }
     }
 
+    /// Resolves a session's selection to one model per role. Anything but a
+    /// virtual model does everything itself.
+    pub fn roles(&self, selection: Option<&str>) -> Roles {
+        let selected = selection.unwrap_or(&self.catalog.default_value_id);
+        // Through the catalog, so only definitions that were found usable count.
+        if let Some(entry) = self.catalog.find(selected)
+            && entry.backend == models::VIRTUAL
+            && let Some(definition) =
+                self.config.virtual_models.iter().find(|definition| definition.name == entry.model)
+        {
+            if let Some(roles) = Roles::of_virtual(&self.config, definition) {
+                return roles;
+            }
+            tracing::warn!(model = selected, "virtual model unavailable; using the default model");
+            return Roles::single(self.binding(None), self.config.limits.context_budget);
+        }
+        Roles::single(self.binding(selection), self.config.limits.context_budget)
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -200,8 +235,8 @@ impl Agent {
     ) -> Result<TurnResult> {
         state.push(Message::user(prompt));
         state.turns += 1;
-        let binding = self.binding(model);
-        let result = self.drive(state, registry, approver, sink, cancel, &binding).await;
+        let roles = self.roles(model);
+        let result = self.drive(state, registry, approver, sink, cancel, &roles).await;
 
         // Persist whatever happened, including a failed or cancelled turn: the
         // partial work is still the truth about this session.
@@ -223,9 +258,9 @@ impl Agent {
         approver: Arc<dyn Approver>,
         sink: &'a dyn EventSink,
         cancel: &'a CancellationToken,
-        binding: &'a ModelBinding,
+        roles: &'a Roles,
     ) -> DriveFuture<'a> {
-        Box::pin(self.drive_inner(state, registry, approver, sink, cancel, binding))
+        Box::pin(self.drive_inner(state, registry, approver, sink, cancel, roles))
     }
 
     async fn drive_inner(
@@ -235,9 +270,10 @@ impl Agent {
         approver: Arc<dyn Approver>,
         sink: &dyn EventSink,
         cancel: &CancellationToken,
-        binding: &ModelBinding,
+        roles: &Roles,
     ) -> Result<TurnResult> {
-        let limits = &self.config.limits;
+        let limits = &Limits { context_budget: roles.context_budget, ..self.config.limits.clone() };
+        let binding = &roles.driver;
         let mut iterations = 0usize;
         let mut last_text = String::new();
         // Loaded here rather than by the caller, so subagents and research
@@ -276,18 +312,18 @@ impl Agent {
                 + serde_json::to_string(&tools).map(|json| json.len() / 4).unwrap_or(0);
 
             // The summariser is a chat completion like any other: it must use
-            // this endpoint's token-limit field, or servers that reject
+            // its endpoint's token-limit field, or servers that reject
             // `max_tokens` would silently fall back to the mechanical digest.
             let summariser = context::SummariserSettings {
-                max_tokens_field: binding.llm.max_tokens_field.as_str(),
-                max_tokens: binding.llm.max_tokens.unwrap_or(SUMMARISER_MAX_TOKENS),
-                temperature: binding.llm.temperature,
+                max_tokens_field: roles.summariser.llm.max_tokens_field.as_str(),
+                max_tokens: roles.summariser.llm.max_tokens.unwrap_or(SUMMARISER_MAX_TOKENS),
+                temperature: roles.summariser.llm.temperature,
             };
             match maybe_compact(
                 state,
                 limits,
-                &binding.client,
-                &binding.model,
+                &roles.summariser.client,
+                &roles.summariser.model,
                 overhead,
                 summariser,
                 cancel,
@@ -350,8 +386,8 @@ impl Agent {
                 match maybe_compact(
                     state,
                     &harder,
-                    &binding.client,
-                    &binding.model,
+                    &roles.summariser.client,
+                    &roles.summariser.model,
                     overhead,
                     summariser,
                     cancel,
@@ -467,7 +503,7 @@ impl Agent {
                 sink.tool_started(&view);
 
                 let outcome = self
-                    .execute_call(call, state, registry, approver.clone(), cancel, sink, binding)
+                    .execute_call(call, state, registry, approver.clone(), cancel, sink, roles)
                     .await;
                 sink.tool_finished(&view, &outcome);
 
@@ -503,7 +539,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
         sink: &dyn EventSink,
-        binding: &ModelBinding,
+        roles: &Roles,
     ) -> ToolOutcome {
         let raw_args = call.function.arguments.trim();
         let args: Value = if raw_args.is_empty() {
@@ -531,7 +567,7 @@ impl Agent {
             }
             "delegate" => self.delegate_to_peer(&args, approver.clone(), cancel).await,
             "research" => {
-                self.fan_out(&args, registry, approver.clone(), cancel, binding, &state.instruction_dirs)
+                self.fan_out(&args, registry, approver.clone(), cancel, roles, &state.instruction_dirs)
                     .await
             },
             "task" => {
@@ -550,7 +586,7 @@ impl Agent {
                         registry,
                         approver,
                         cancel,
-                        binding,
+                        roles,
                         &state.instruction_dirs,
                     )
                     .await
@@ -582,7 +618,7 @@ impl Agent {
         registry: &'a ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &'a CancellationToken,
-        binding: &'a ModelBinding,
+        roles: &'a Roles,
         instruction_dirs: &'a [std::path::PathBuf],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(String, StopReason)>> + Send + 'a>,
@@ -595,13 +631,14 @@ impl Agent {
                  with your findings only — the parent sees nothing else you produce.\n\n\
                  Subtask:\n{prompt}"
             );
+            let roles = roles.for_subagent(self.config.limits.context_budget);
             let mut sub_state = ConversationState::new();
             // Rules the parent already found apply from the first step.
             sub_state.instruction_dirs = instruction_dirs.to_vec();
             sub_state.push(Message::user(brief));
 
             let result = self
-                .drive(&mut sub_state, &sub_registry, approver, &NullSink, cancel, binding)
+                .drive(&mut sub_state, &sub_registry, approver, &NullSink, cancel, &roles)
                 .await?;
             Ok((result.text, result.stop_reason))
         })
@@ -691,7 +728,7 @@ impl Agent {
         registry: &ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
-        binding: &ModelBinding,
+        roles: &Roles,
         instruction_dirs: &[std::path::PathBuf],
     ) -> ToolOutcome {
         let Some(questions) = args.get("questions").and_then(Value::as_array) else {
@@ -712,8 +749,6 @@ impl Agent {
         let dropped = questions.len().saturating_sub(limit);
         questions.truncate(limit);
 
-        // The tasks spawned below need 'static, so each task takes its own
-        // clone of the binding.
         let concurrency = self.config.research.concurrency.clamp(1, limit);
         let excerpt = self.config.research.branch_excerpt_chars;
         let branch_timeout = std::time::Duration::from_secs(
@@ -740,9 +775,8 @@ impl Agent {
                 }
             };
             let cancel = cancel.clone();
-            // Branches run on the model the session selected; each task takes
-            // an owned copy.
-            let binding = binding.clone();
+            // Each task takes an owned copy.
+            let roles = roles.for_subagent(self.config.limits.context_budget);
             let instruction_dirs = instruction_dirs.to_vec();
 
             tasks.push(tokio::spawn(async move {
@@ -756,7 +790,7 @@ impl Agent {
 
                 let outcome = tokio::time::timeout(
                     branch_timeout,
-                    run_branch(&sub_registry, approver, &mut state, &cancel, binding),
+                    run_branch(&sub_registry, approver, &mut state, &cancel, roles),
                 )
                 .await;
                 let result = match outcome {
@@ -876,10 +910,10 @@ async fn run_branch(
     approver: Arc<dyn Approver>,
     state: &mut ConversationState,
     cancel: &CancellationToken,
-    binding: ModelBinding,
+    roles: Roles,
 ) -> Result<String> {
     let agent = Agent::new(Arc::new(registry.config().clone()))?;
-    let result = agent.drive(state, registry, approver, &NullSink, cancel, &binding).await?;
+    let result = agent.drive(state, registry, approver, &NullSink, cancel, &roles).await?;
     Ok(result.text)
 }
 
