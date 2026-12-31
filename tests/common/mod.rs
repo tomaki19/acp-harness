@@ -28,6 +28,8 @@ pub enum StreamStep {
     /// A reasoning trace followed by one tool call, as a thinking model streams
     /// it. The trace is what history trimming has to drop from older messages.
     ThinkingToolCall { think: String, name: String, arguments: String },
+    /// A plain answer after a pause.
+    Slow(Duration, String),
     /// HTTP 400 with an overflow message, as an endpoint that cannot fit the
     /// prompt would send.
     Overflow,
@@ -153,6 +155,10 @@ fn serve_connection(
                 (status, body.into_bytes())
             }
             Some(StreamStep::Text(text)) => (200, sse_text(&text)),
+            Some(StreamStep::Slow(pause, text)) => {
+                std::thread::sleep(pause);
+                (200, sse_text(&text))
+            }
             Some(StreamStep::ToolCall { name, arguments }) => (200, sse_tool_call(&name, &arguments)),
             Some(StreamStep::ToolCalls(calls)) => (200, sse_tool_calls(&calls)),
             Some(StreamStep::ThinkingToolCall { think, name, arguments }) => {
@@ -374,6 +380,7 @@ impl Harness {
             .env("HARNESS_API_KEY", "harness-test-key")
             // Never the sessions of whoever runs the tests.
             .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -566,6 +573,15 @@ impl Harness {
             .collect::<Vec<_>>()
             .join("");
         Turn { stop_reason, text }
+    }
+
+    /// Allows whatever is asked within `time`.
+    pub fn answer_pending(&mut self, time: Duration) {
+        if let Ok(event) = self.events.recv_timeout(time)
+            && event["method"] == "session/request_permission"
+        {
+            self.answer_permission(&event, true);
+        }
     }
 
     /// Waits for the first update matching `predicate`, without waiting for the

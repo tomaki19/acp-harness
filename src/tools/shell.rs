@@ -25,6 +25,23 @@ use crate::config::Config;
 /// Variables the child inherits. Everything else is dropped.
 const ENV_KEEP: [&str; 4] = ["LANG", "LC_ALL", "TERM", "TMPDIR"];
 
+/// A command and what it may touch.
+#[derive(Debug, Clone, Copy)]
+pub struct Run<'a> {
+    pub command: &'a str,
+    pub cwd: &'a Path,
+    /// Writable.
+    pub roots: &'a [PathBuf],
+    /// A folder to read besides them, if it exists.
+    pub readable: Option<&'a Path>,
+    /// Readable places in the home directory besides [`READABLE_IN_HOME`].
+    pub home_dirs: &'a [PathBuf],
+    pub timeout_secs: u64,
+    pub allow_network: bool,
+    /// Bytes kept of the start and of the end of each output stream.
+    pub capture_limit: usize,
+}
+
 /// The sandbox a command will be run inside.
 enum Sandbox {
     /// Arguments to pass to `bwrap` before the command itself.
@@ -36,26 +53,24 @@ enum Sandbox {
 /// Builds the bubblewrap invocation that contains a command.
 ///
 /// The mount plan is the security boundary: system paths are read-only, the
-/// workspace roots are the only writable host content, `$HOME` is bound
-/// **read-only** with credentials covered up (so a toolchain there works; see
-/// [`credential_covers`]), and `/tmp` and `/run` are fresh tmpfs mounts so host
+/// workspace roots are the only writable host content, `$HOME` is empty but for
+/// toolchains, bound **read-only** (see [`READABLE_IN_HOME`]), and `/tmp` and `/run` are fresh tmpfs mounts so host
 /// sockets (Docker, the session D-Bus bus) are unreachable. `--unshare-all`
 /// drops the network unless the configuration allows it. Commands are confined
 /// to the workspace because nothing else writable exists.
 ///
-/// Order matters: `$HOME` is bound before the workspace roots, because a later
-/// bind over a path wins and a read-only home covering the workspace would make
-/// every write to the project fail.
-async fn sandbox_prefix(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Result<Sandbox, String> {
+/// Order matters: `$HOME` is set up before the workspace roots, because a later
+/// mount over a path wins and would hide a workspace that lies in the home.
+async fn sandbox_prefix(run: &Run<'_>) -> Sandbox {
     if !bwrap_available().await {
-        return Ok(Sandbox::BubblewrapMissing);
+        return Sandbox::BubblewrapMissing;
     }
-    Ok(Sandbox::Bubblewrap(mount_plan(cwd, roots, allow_network)))
+    Sandbox::Bubblewrap(mount_plan(run))
 }
 
 /// The full bwrap argument list. Shared by the availability probe and the real
 /// invocation so the two can never disagree about what is mounted.
-fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String> {
+fn mount_plan(run: &Run<'_>) -> Vec<String> {
     // Real directories to bind read-only. `/bin`, `/sbin`, `/lib*` are NOT here:
     // they are created as symlinks below, and mounting over a symlink fails.
     const SYSTEM_PATHS: [&str; 3] = ["/usr", "/etc", "/opt"];
@@ -93,16 +108,25 @@ fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String>
     args.extend(["--tmpfs".into(), "/run".into()]);
     args.extend(["--tmpfs".into(), "/var/tmp".into()]);
 
-    // A toolchain under the user's home is useful but must stay read-only.
-    //
-    // This MUST come before the workspace roots. Mounts stack, and the last
-    // bind over a path wins: binding a read-only `$HOME` after a workspace that
-    // lives under it silently makes that workspace read-only, so every command
-    // that writes to the project fails with "Read-only file system".
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_dir());
-    args.extend(home_and_root_mounts(home.as_deref(), roots));
+    let home = home_dir();
+    let mut home_dirs = run.home_dirs.to_vec();
+    for (_, folder) in toolchain_homes(run.allow_network) {
+        if home.as_ref().is_some_and(|home| folder.starts_with(home)) {
+            home_dirs.push(folder);
+        } else {
+            args.extend(bind("--ro-bind", &folder));
+            for name in ["credentials", "credentials.toml"] {
+                let file = folder.join(name);
+                if file.exists() {
+                    args.extend(["--ro-bind".into(), "/dev/null".into(), file.to_string_lossy().into()]);
+                }
+            }
+        }
+    }
+    let readable = run.readable.filter(|folder| folder.is_dir());
+    args.extend(home_and_root_mounts(home.as_deref(), &home_dirs, run.roots, readable));
 
-    if !allow_network {
+    if !run.allow_network {
         // Unshare every namespace, including the network.
         args.push("--unshare-all".into());
     } else {
@@ -116,14 +140,45 @@ fn mount_plan(cwd: &Path, roots: &[PathBuf], allow_network: bool) -> Vec<String>
     args.push("--die-with-parent".into());
     // A new session detaches from the controlling terminal.
     args.push("--new-session".into());
-    args.extend(["--chdir".into(), cwd.to_string_lossy().to_string()]);
+    args.extend(["--chdir".into(), run.cwd.to_string_lossy().to_string()]);
 
     args
 }
 
-/// Places under the home directory that hold credentials. No build needs them,
-/// and whatever a command prints is sent to the model endpoint.
-const HIDDEN_IN_HOME: [&str; 12] = [
+/// What a command may read in the home directory: toolchains. Everything else
+/// is hidden, because whatever a command prints is sent to the model endpoint,
+/// and a list of secrets to hide is never complete.
+const READABLE_IN_HOME: [&str; 25] = [
+    ".cargo",
+    ".rustup",
+    ".local/bin",
+    ".local/lib",
+    ".local/share/uv",
+    ".local/share/pipx",
+    ".local/share/mise",
+    ".local/share/pnpm",
+    ".local/share/fnm",
+    ".nvm",
+    ".pyenv",
+    ".rbenv",
+    ".asdf",
+    ".volta",
+    ".bun",
+    ".deno",
+    ".sdkman",
+    ".ghcup",
+    ".opam",
+    ".juliaup",
+    "go/bin",
+    "go/pkg",
+    ".m2/repository",
+    ".gradle/caches",
+    ".gradle/wrapper",
+];
+
+/// Credentials that stay hidden even in a readable place, or when the home
+/// directory itself is the workspace.
+const HIDDEN_IN_HOME: [&str; 31] = [
     ".ssh",
     ".gnupg",
     ".aws",
@@ -134,44 +189,114 @@ const HIDDEN_IN_HOME: [&str; 12] = [
     ".config/gcloud",
     ".config/gh",
     ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
     ".git-credentials",
+    ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude.json",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".paseo/config.json",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    ".mozilla",
+    ".thunderbird",
+    ".config/Code",
+    ".config/chromium",
+    ".config/google-chrome",
+    ".bash_history",
+    ".zsh_history",
+    ".python_history",
+    ".local/share/fish/fish_history",
 ];
 
+fn bind(flag: &str, path: &Path) -> [String; 3] {
+    let path = path.to_string_lossy().to_string();
+    [flag.to_string(), path.clone(), path]
+}
+
+/// The home directory by its real path. `/` is none: it cannot be hidden.
+fn home_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?).canonicalize().ok()?;
+    (home.is_dir() && home.parent().is_some()).then_some(home)
+}
+
+/// Where Rust's tools live, for commands whose `HOME` is the workspace: rustup
+/// finds no toolchain without it. With a network, cargo has crates to download
+/// and gets no `CARGO_HOME`, since this one is read-only.
+fn toolchain_homes(allow_network: bool) -> Vec<(&'static str, PathBuf)> {
+    [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")]
+        .into_iter()
+        .filter(|(name, _)| !(allow_network && *name == "CARGO_HOME"))
+        .filter_map(|(name, folder)| {
+            let path = match std::env::var_os(name) {
+                Some(path) => PathBuf::from(path),
+                None => home_dir()?.join(folder),
+            };
+            path.canonicalize().ok().filter(|path| path.is_dir()).map(|path| (name, path))
+        })
+        .collect()
+}
+
 /// The home directory and the workspace roots, which are the only writable host
-/// content. A root that contains the home replaces the read-only one, and the
-/// credentials are covered either way. Any other root comes last: it was named
-/// as a workspace, so it stays visible even inside a covered folder.
-fn home_and_root_mounts(home: Option<&Path>, roots: &[PathBuf]) -> Vec<String> {
-    let bind = |flag: &str, path: &Path| {
-        let target = path.to_string_lossy().to_string();
-        [flag.to_string(), target.clone(), target]
-    };
+/// content. The home is an empty folder with the toolchains in it, unless a
+/// root contains it; credentials are covered either way. Any other root comes
+/// last: it was named as a workspace, so it is visible wherever it lies.
+fn home_and_root_mounts(
+    home: Option<&Path>,
+    home_dirs: &[PathBuf],
+    roots: &[PathBuf],
+    readable: Option<&Path>,
+) -> Vec<String> {
     let (around_home, other): (Vec<&PathBuf>, Vec<&PathBuf>) =
         roots.iter().partition(|root| home.is_some_and(|home| home.starts_with(root)));
 
     let mut args: Vec<String> =
         around_home.iter().flat_map(|root| bind("--bind", root)).collect();
-    if let Some(home) = home {
-        if around_home.is_empty() {
-            args.extend(bind("--ro-bind", home));
+    let hidden_home = home.filter(|_| around_home.is_empty());
+    let mut visible = Vec::new();
+    if let Some(home) = hidden_home {
+        args.extend(["--tmpfs".into(), home.to_string_lossy().to_string()]);
+        let added = home_dirs.iter().map(|path| path.strip_prefix("~").unwrap_or(path));
+        for path in READABLE_IN_HOME.iter().map(Path::new).chain(added) {
+            let path = home.join(path);
+            // Anything else would go over the private /tmp or a system folder.
+            if path.starts_with(home) && path != home && path.exists() {
+                args.extend(bind("--ro-bind", &path));
+                visible.push(path);
+            }
         }
-        args.extend(credential_covers(home));
+    }
+    if let Some(home) = home {
+        args.extend(credential_covers(home, hidden_home.map(|_| visible.as_slice())));
     }
     args.extend(other.iter().flat_map(|root| bind("--bind", root)));
+    args.extend(readable.into_iter().flat_map(|folder| bind("--ro-bind", folder)));
+    if let Some(home) = hidden_home {
+        // Last, since the mounts above need their mount points. A file written
+        // here would be gone after the command, so writing has to fail.
+        args.extend(["--remount-ro".into(), home.to_string_lossy().to_string()]);
+    }
     args
 }
 
 /// Covers for the credentials under the home directory: an empty folder over a
 /// folder, an unreadable file over a file. The harness's own configuration and
 /// transcripts are covered too, since they hold keys and other projects' code.
-fn credential_covers(home: &Path) -> Vec<String> {
+/// If only the `visible` places can be seen, there is nothing to cover elsewhere,
+/// and a place that was itself asked for by name stays open.
+fn credential_covers(home: &Path, visible: Option<&[PathBuf]>) -> Vec<String> {
     let mut args = Vec::new();
     let Ok(real_home) = home.canonicalize() else { return args };
 
     let mut hidden: Vec<PathBuf> = HIDDEN_IN_HOME.iter().map(|path| home.join(path)).collect();
     hidden.extend(Config::default_path().and_then(|path| path.parent().map(Path::to_path_buf)));
     hidden.push(SessionStore::default_root());
+    if let Some(cargo) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
+        hidden.extend([cargo.join("credentials"), cargo.join("credentials.toml")]);
+    }
     for path in hidden {
         // Through links, as dotfile managers use them: covering the link itself
         // would leave the real folder open. A target outside the home is not
@@ -181,7 +306,12 @@ fn credential_covers(home: &Path) -> Vec<String> {
         if inside.as_os_str().is_empty() {
             continue;
         }
-        let covered = home.join(inside).to_string_lossy().to_string();
+        let covered = home.join(inside);
+        let within = |place: &PathBuf| covered.starts_with(place) && covered != *place;
+        if visible.is_some_and(|visible| !visible.iter().any(within)) {
+            continue;
+        }
+        let covered = covered.to_string_lossy().to_string();
         if real.is_dir() {
             args.extend(["--tmpfs".into(), covered]);
         } else {
@@ -201,7 +331,16 @@ async fn bwrap_available() -> bool {
     // directory, which the mount plan does not bind, so the probe would fail
     // for a reason that has nothing to do with the sandbox.
     let probe_dir = PathBuf::from("/tmp");
-    let args = mount_plan(&probe_dir, std::slice::from_ref(&probe_dir), false);
+    let args = mount_plan(&Run {
+        command: "",
+        cwd: &probe_dir,
+        roots: std::slice::from_ref(&probe_dir),
+        readable: None,
+        home_dirs: &[],
+        timeout_secs: 0,
+        allow_network: false,
+        capture_limit: 0,
+    });
     let status = Command::new("bwrap")
         .args(&args)
         .args(["--", "/bin/sh", "-c", "exit 0"])
@@ -225,29 +364,97 @@ async fn bwrap_available() -> bool {
     }
 }
 
-pub async fn run_command(
-    command: &str,
-    cwd: &Path,
-    roots: &[PathBuf],
-    timeout_secs: u64,
-    allow_network: bool,
-    capture_limit: usize,
-    cancel: &CancellationToken,
-) -> ToolOutcome {
-    let mut child_cmd = match sandbox_prefix(cwd, roots, allow_network).await {
-        Ok(Sandbox::Bubblewrap(args)) => {
+/// How a command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Exit(i32),
+    Signal,
+    TimedOut,
+    Cancelled,
+}
+
+/// A command that ran, and what is left of its output.
+#[derive(Debug)]
+pub struct Finished {
+    pub end: End,
+    stdout: Captured,
+    stderr: Captured,
+}
+
+impl Finished {
+    pub fn stdout(&self) -> String {
+        self.stdout.text()
+    }
+
+    pub fn stderr(&self) -> String {
+        self.stderr.text()
+    }
+}
+
+/// Runs a command and reports it to the model.
+pub async fn run_command(run: Run<'_>, cancel: &CancellationToken) -> ToolOutcome {
+    let finished = match execute(run, cancel).await {
+        Ok(finished) => finished,
+        Err(message) => return ToolOutcome::err(message),
+    };
+    // Stated up front, where trimming the report cannot remove it.
+    let mut cut = String::new();
+    for (name, captured) in [("stdout", &finished.stdout), ("stderr", &finished.stderr)] {
+        if captured.dropped() > 0 {
+            cut.push_str(&format!(
+                "[{name} was {} bytes; only its start and end were kept]\n",
+                captured.total
+            ));
+        }
+    }
+    let (stdout, stderr) = (finished.stdout(), finished.stderr());
+
+    let mut report = match finished.end {
+        End::Exit(code) => format!("exit code {code}\n"),
+        End::Signal => "terminated by signal\n".to_string(),
+        End::TimedOut | End::Cancelled => {
+            let reason = if finished.end == End::Cancelled { "cancelled" } else { "timed out" };
+            return ToolOutcome::err(format!(
+                "command {reason} after {}s\n{cut}--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+                run.timeout_secs
+            ));
+        }
+    };
+    report.push_str(&cut);
+    for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
+        if !text.is_empty() {
+            report.push_str(&format!("--- {name} ---\n{text}"));
+            if !text.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+    }
+    if stdout.is_empty() && stderr.is_empty() {
+        report.push_str("(no output)\n");
+    }
+
+    if finished.end == End::Exit(0) {
+        ToolOutcome::ok(report)
+    } else {
+        ToolOutcome::err(report)
+    }
+}
+
+/// Runs a command in the sandbox. An error means that it did not run.
+pub async fn execute(run: Run<'_>, cancel: &CancellationToken) -> Result<Finished, String> {
+    let cwd = run.cwd;
+    let mut child_cmd = match sandbox_prefix(&run).await {
+        Sandbox::Bubblewrap(args) => {
             let mut c = Command::new("bwrap");
-            c.args(&args).arg("sh").arg("-c").arg(command);
+            c.args(&args).arg("sh").arg("-c").arg(run.command);
             c
         }
-        Ok(Sandbox::BubblewrapMissing) => {
-            return ToolOutcome::err(
-                "command sandbox unavailable: `bwrap` (bubblewrap) is not installed. \
+        Sandbox::BubblewrapMissing => {
+            return Err("command sandbox unavailable: `bwrap` (bubblewrap) is not installed. \
                  The console refuses to run commands without it rather than executing \
-                 them unsandboxed. Install bubblewrap to enable run_command.",
-            );
+                 them unsandboxed. Install bubblewrap to enable run_command."
+                .into());
         }
-        Err(message) => return ToolOutcome::err(message),
     };
 
     child_cmd
@@ -260,7 +467,8 @@ pub async fn run_command(
         .env("PATH", default_path())
         .env("HOME", cwd)
         .env("TERM", "dumb")
-        .env("PWD", cwd);
+        .env("PWD", cwd)
+        .envs(toolchain_homes(run.allow_network));
 
     for name in ENV_KEEP {
         if let Ok(value) = std::env::var(name) {
@@ -275,90 +483,37 @@ pub async fn run_command(
         child_cmd.as_std_mut().process_group(0);
     }
 
-    let mut child = match child_cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => return ToolOutcome::err(format!("spawning command: {e}")),
-    };
+    let mut child = child_cmd.spawn().map_err(|e| format!("spawning command: {e}"))?;
     let pid = child.id();
 
     let stdout_pipe = child.stdout.take().expect("stdout was piped");
     let stderr_pipe = child.stderr.take().expect("stderr was piped");
 
     // Drain both pipes concurrently or a chatty child deadlocks on a full pipe.
-    let stdout_task = tokio::spawn(capture(stdout_pipe, capture_limit));
-    let stderr_task = tokio::spawn(capture(stderr_pipe, capture_limit));
+    let stdout_task = tokio::spawn(capture(stdout_pipe, run.capture_limit));
+    let stderr_task = tokio::spawn(capture(stderr_pipe, run.capture_limit));
 
-    let deadline = Duration::from_secs(timeout_secs);
-    let wait = tokio::select! {
+    let deadline = Duration::from_secs(run.timeout_secs);
+    let ended = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        result = tokio::time::timeout(deadline, child.wait()) => {
-            result.ok()
-        }
+        _ = cancel.cancelled() => Err(End::Cancelled),
+        result = tokio::time::timeout(deadline, child.wait()) => result.map_err(|_| End::TimedOut),
     };
-
-    let (status, timed_out) = match wait {
-        Some(Ok(status)) => (Some(status), false),
-        Some(Err(e)) => return ToolOutcome::err(format!("waiting for command: {e}")),
-        None => {
-            // Timeout or cancellation: take down the whole group.
+    let end = match ended {
+        Ok(Ok(status)) => status.code().map_or(End::Signal, End::Exit),
+        Ok(Err(e)) => return Err(format!("waiting for command: {e}")),
+        Err(end) => {
+            // Take down the whole group.
             kill_group(pid, &mut child).await;
-            (None, true)
+            end
         }
     };
 
-    let (stdout, stderr) =
-        (stdout_task.await.unwrap_or_default(), stderr_task.await.unwrap_or_default());
-    // Stated up front, where trimming the report cannot remove it.
-    let mut cut = String::new();
-    for (name, captured) in [("stdout", &stdout), ("stderr", &stderr)] {
-        if captured.dropped() > 0 {
-            cut.push_str(&format!(
-                "[{name} was {} bytes; only its start and end were kept]\n",
-                captured.total
-            ));
-        }
-    }
-    let (stdout, stderr) = (stdout.text(), stderr.text());
-
-    if timed_out {
-        let reason = if cancel.is_cancelled() { "cancelled" } else { "timed out" };
-        return ToolOutcome::err(format!(
-            "command {reason} after {timeout_secs}s\n{cut}--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        ));
-    }
-
-    let code = status.and_then(|s| s.code());
-    let mut report = String::new();
-    match code {
-        Some(0) => report.push_str("exit code 0\n"),
-        Some(code) => report.push_str(&format!("exit code {code}\n")),
-        None => report.push_str("terminated by signal\n"),
-    }
-    report.push_str(&cut);
-    if !stdout.is_empty() {
-        report.push_str("--- stdout ---\n");
-        report.push_str(&stdout);
-        if !stdout.ends_with('\n') {
-            report.push('\n');
-        }
-    }
-    if !stderr.is_empty() {
-        report.push_str("--- stderr ---\n");
-        report.push_str(&stderr);
-        if !stderr.ends_with('\n') {
-            report.push('\n');
-        }
-    }
-    if stdout.is_empty() && stderr.is_empty() {
-        report.push_str("(no output)\n");
-    }
-
-    if code == Some(0) {
-        ToolOutcome::ok(report)
-    } else {
-        ToolOutcome::err(report)
-    }
+    Ok(Finished {
+        end,
+        stdout: stdout_task.await.unwrap_or_default(),
+        stderr: stderr_task.await.unwrap_or_default(),
+    })
 }
 
 /// The start and the end of a stream, and how long it was. A command can print
@@ -424,29 +579,44 @@ async fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+/// The harness's own search path. A client started from the desktop often lacks
+/// the folders that only a login shell adds.
 fn default_path() -> String {
-    std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+    let mut path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    for folder in [".cargo/bin", ".local/bin", "go/bin"] {
+        let Some(folder) = home_dir().map(|home| home.join(folder)) else { break };
+        let folder = folder.to_string_lossy();
+        if Path::new(folder.as_ref()).is_dir() && !path.split(':').any(|entry| entry == folder) {
+            path = format!("{path}:{folder}");
+        }
+    }
+    path
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A command with the settings most tests want.
+    pub(super) fn plain<'a>(command: &'a str, root: &'a PathBuf) -> Run<'a> {
+        Run {
+            command,
+            cwd: root,
+            roots: std::slice::from_ref(root),
+            readable: None,
+            home_dirs: &[],
+            timeout_secs: 20,
+            allow_network: false,
+            capture_limit: 32 * 1024,
+        }
+    }
+
     /// Runs a command in a throwaway workspace with full containment.
     async fn run(command: &str) -> ToolOutcome {
         let _guard = super::path_lock().lock().await;
         let dir = tempfile::tempdir().expect("temp dir");
-        let roots = vec![dir.path().canonicalize().expect("canonical")];
-        run_command(
-            command,
-            &roots[0],
-            &roots,
-            20,
-            false,
-            32 * 1024,
-            &CancellationToken::new(),
-        )
-        .await
+        let root = dir.path().canonicalize().expect("canonical");
+        run_command(plain(command, &root), &CancellationToken::new()).await
     }
 
     #[tokio::test]
@@ -485,12 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().canonicalize().expect("canonical");
         let out = run_command(
-            "echo created > made.txt && ls",
-            &root,
-            std::slice::from_ref(&root),
-            20,
-            false,
-            32 * 1024,
+            Run { timeout_secs: 20, ..plain("echo created > made.txt && ls", &root) },
             &CancellationToken::new(),
         )
         .await;
@@ -513,37 +678,76 @@ mod tests {
         assert!(!Path::new(&format!("{home}/.harness-probe")).exists());
     }
 
+    /// Runs a script with `home` as the home directory.
+    async fn run_with_home(home: &Path, home_dirs: &[PathBuf], root: &PathBuf, script: &str) -> String {
+        let mut args = mount_plan(&plain("", root));
+        args.extend(home_and_root_mounts(Some(home), home_dirs, std::slice::from_ref(root), None));
+        let out = Command::new("bwrap").args(&args).args(["sh", "-c", script]).output().await.unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
     #[tokio::test]
-    async fn credentials_in_the_home_are_covered_up() {
+    async fn only_toolchains_are_visible_in_the_home() {
         let _guard = super::path_lock().lock().await;
         let dir = tempfile::tempdir().expect("temp dir");
         let base = dir.path().canonicalize().expect("canonical");
-        let (home, root) = (base.join("home"), base.join("work"));
+        let (home, root) = (base.join("home"), base.join("home/code/project"));
+        for (path, text) in [
+            (".cargo/bin/tool", "TOOL "),
+            (".cargo/credentials.toml", "KEY-1"),
+            (".some-agent/token", "KEY-2"),
+            (".bash_history", "KEY-3"),
+            ("code/other/x", "KEY-4"),
+            ("sdk/lib", "SDK "),
+            ("code/project/x", "MINE"),
+            ("../other/x", "KEY-5"),
+        ] {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), text).unwrap();
+        }
+        let script = format!(
+            "cd {}; cat .cargo/bin/tool .cargo/credentials.toml .some-agent/token .bash_history \
+             code/other/x ../other/x sdk/lib code/project/x 2>/dev/null; echo; ls -A; \
+             touch new .cargo/new 2>/dev/null || echo read-only; touch code/project/y && echo written",
+            home.display()
+        );
+        let out = run_with_home(&home, &["~/sdk".into(), base.join("other"), "~".into()], &root, &script).await;
+        assert_eq!(out, "TOOL SDK MINE\n.cargo\ncode\nsdk\nread-only\nwritten\n");
+    }
+
+    #[tokio::test]
+    async fn credentials_are_covered_when_the_home_is_the_workspace() {
+        let _guard = super::path_lock().lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().canonicalize().expect("canonical");
+        let home = base.join("home");
         std::fs::create_dir_all(home.join("dotfiles/ssh")).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(home.join("dotfiles/ssh/id"), "KEY-1").unwrap();
         std::os::unix::fs::symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
         std::fs::write(home.join(".netrc"), "KEY-2").unwrap();
         std::fs::write(home.join("tool"), "TOOL").unwrap();
 
-        let mut args = mount_plan(&root, std::slice::from_ref(&root), false);
-        let script = format!("cd {} && cat .ssh/id dotfiles/ssh/id .netrc tool; exit 0", home.display());
-        // Also when the home, or a folder around it, is the workspace itself.
-        for root in [&root, &home, &base] {
-            let mut args = args.clone();
-            args.extend(home_and_root_mounts(Some(&home), std::slice::from_ref(root)));
-            let out =
-                Command::new("bwrap").args(&args).args(["sh", "-c", &script]).output().await.unwrap();
-            let text = String::from_utf8_lossy(&out.stdout);
-            assert_eq!(text, "TOOL", "{root:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let script = format!(
+            "cd {} && cat .ssh/id dotfiles/ssh/id .netrc tool 2>/dev/null",
+            home.display()
+        );
+        for root in [&home, &base] {
+            assert_eq!(run_with_home(&home, &[], root, &script).await, "TOOL", "{root:?}");
         }
-
         // A workspace inside a covered folder was asked for by name.
         let inside = home.join("dotfiles/ssh");
-        args.extend(home_and_root_mounts(Some(&home), std::slice::from_ref(&inside)));
         let script = format!("cat {}/id", inside.display());
-        let out = Command::new("bwrap").args(&args).args(["sh", "-c", &script]).output().await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "KEY-1");
+        assert_eq!(run_with_home(&home, &[], &inside, &script).await, "KEY-1");
+    }
+
+    #[tokio::test]
+    async fn a_rustup_toolchain_works() {
+        // Only where one is installed in the usual place.
+        let Some(home) = home_dir().filter(|home| home.join(".cargo/bin/cargo").exists()) else {
+            return;
+        };
+        let out = run("cargo --version").await;
+        assert!(out.output.contains("cargo 1."), "{}: {}", home.display(), out.output);
     }
 
     #[tokio::test]
@@ -608,12 +812,7 @@ mod tests {
         let root = dir.path().canonicalize().expect("canonical");
         let started = std::time::Instant::now();
         let out = run_command(
-            "sleep 30",
-            &root,
-            std::slice::from_ref(&root),
-            1,
-            false,
-            32 * 1024,
+            Run { timeout_secs: 1, ..plain("sleep 30", &root) },
             &CancellationToken::new(),
         )
         .await;
@@ -635,6 +834,7 @@ fn path_lock() -> &'static tokio::sync::Mutex<()> {
 
 #[cfg(test)]
 mod fail_closed_tests {
+    use super::tests::plain;
     use super::*;
 
     /// With `bwrap` unreachable the console must refuse, never fall back to an
@@ -661,14 +861,9 @@ mod fail_closed_tests {
                     // SAFETY: scoped to this blocking task; PATH is restored below.
                     unsafe { std::env::set_var("PATH", "/nonexistent-harness-path") };
                     let out = run_command(
-                        "echo should-not-run",
-                        &root,
-                        std::slice::from_ref(&root),
-                        5,
-                        false,
-                        32 * 1024,
-                        &CancellationToken::new(),
-                    )
+            Run { timeout_secs: 5, ..plain("echo should-not-run", &root) },
+            &CancellationToken::new(),
+        )
                     .await;
                     match saved {
                         Some(value) => unsafe { std::env::set_var("PATH", value) },
@@ -694,7 +889,7 @@ mod fail_closed_tests {
     fn mount_plan_denies_home_and_sockets() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().canonicalize().expect("canonical");
-        let plan = mount_plan(&root, std::slice::from_ref(&root), false);
+        let plan = mount_plan(&plain("", &root));
         // /run is replaced by an empty tmpfs, so host sockets are gone.
         assert!(plan.windows(2).any(|w| w == ["--tmpfs", "/run"]));
         // The workspace is the only writable bind.
@@ -727,7 +922,7 @@ mod fail_closed_tests {
             return; // home not writable for this user; nothing to assert
         };
         let root = dir.path().canonicalize().expect("canonical");
-        let plan = mount_plan(&root, std::slice::from_ref(&root), false);
+        let plan = mount_plan(&plain("", &root));
 
         // The read-only home must be bound before the workspace.
         let find = |needle: &str| plan.iter().position(|arg| arg == needle);

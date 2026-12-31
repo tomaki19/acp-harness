@@ -37,7 +37,7 @@ type Connection = RunningService<RoleClient, ClientConfig>;
 /// How long a server may take to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// Process groups of the running servers, for [`stop_all`].
+/// Process groups of the running servers and peer agents, for [`stop_all`].
 static GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
 
 fn groups() -> MutexGuard<'static, BTreeSet<i32>> {
@@ -51,11 +51,11 @@ fn signal(group: i32, signal: i32) -> bool {
     unsafe { libc::kill(-group, signal) == 0 }
 }
 
-/// Keeps a server's process group listed until it is gone.
-struct Group(i32);
+/// Keeps a process group listed until it is gone, and ends it when dropped.
+pub(crate) struct Group(i32);
 
 impl Group {
-    fn new(leader: i32) -> Self {
+    pub(crate) fn new(leader: i32) -> Self {
         groups().insert(leader);
         Self(leader)
     }

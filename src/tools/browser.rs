@@ -17,6 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -60,10 +61,23 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
+/// Asks before the first request to a site, and says why it was refused.
+#[async_trait]
+pub trait SiteGate: Send + Sync {
+    async fn refuses(&self, url: &reqwest::Url, site: &str) -> Option<ToolOutcome>;
+}
+
+/// What an approval covers: the host, with its port unless that is the usual one.
+fn site_of(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
+}
+
 pub async fn fetch_url(
     http: &reqwest::Client,
     config: &BrowserConfig,
     args: &Value,
+    gate: &dyn SiteGate,
     cancel: &CancellationToken,
 ) -> ToolOutcome {
     if !config.enabled {
@@ -84,8 +98,21 @@ pub async fn fetch_url(
         Err(e) => return ToolOutcome::err(format!("invalid URL {raw:?}: {e}")),
     };
 
+    let mut asked = Vec::new();
     for hop in 0..=config.max_redirects {
-        if let Err(e) = check_target(&url, config).await {
+        if let Err(e) = check_rules(&url, config) {
+            return ToolOutcome::err(e);
+        }
+        // Before the name is looked up, which already tells its owner something.
+        // A redirect can lead anywhere, so another site is another question.
+        let site = site_of(&url);
+        if !asked.contains(&site) {
+            if let Some(refusal) = gate.refuses(&url, &site).await {
+                return refusal;
+            }
+            asked.push(site);
+        }
+        if let Err(e) = check_addresses(&url, config).await {
             return ToolOutcome::err(e);
         }
 
@@ -172,8 +199,8 @@ pub async fn fetch_url(
     ToolOutcome::err("redirect limit reached")
 }
 
-/// Rejects URLs that would let the model reach the host's own services.
-async fn check_target(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), String> {
+/// Rejects what can be told from the URL alone, without any network traffic.
+fn check_rules(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("scheme {scheme:?} is not allowed; use http or https"));
@@ -194,28 +221,25 @@ async fn check_target(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), 
         ));
     }
 
+    let address = match host {
+        url::Host::Ipv4(ip) => IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => IpAddr::V6(ip),
+        url::Host::Domain(_) => return Ok(()),
+    };
+    if !config.allow_private_networks && !is_public(address) {
+        return Err(format!("address {address} is private or loopback; refusing to fetch"));
+    }
+    Ok(())
+}
+
+/// Rejects names that lead to the host's own services.
+async fn check_addresses(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), String> {
+    let Some(url::Host::Domain(host_display)) = url.host() else { return Ok(()) };
     if config.allow_private_networks {
         return Ok(());
     }
-
     let port = url.port_or_known_default().unwrap_or(80);
-    match host {
-        url::Host::Ipv4(ip) => {
-            if !is_public(IpAddr::V4(ip)) {
-                return Err(format!("address {ip} is private or loopback; refusing to fetch"));
-            }
-            return Ok(());
-        }
-        url::Host::Ipv6(ip) => {
-            if !is_public(IpAddr::V6(ip)) {
-                return Err(format!("address {ip} is private or loopback; refusing to fetch"));
-            }
-            return Ok(());
-        }
-        url::Host::Domain(_) => {}
-    }
-
-    let resolved = tokio::net::lookup_host((host_display.as_str(), port))
+    let resolved = tokio::net::lookup_host((host_display, port))
         .await
         .map_err(|e| format!("resolving {host_display}: {e}"))?;
     let mut any = false;
@@ -237,7 +261,7 @@ async fn check_target(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), 
 /// Whether `host` matches the allowlist. A leading dot is ignored, and a
 /// suffix match must fall on a label boundary so `evil-example.com` does not
 /// match `example.com`.
-fn domain_allowed(host: &str, allowed: &[String]) -> bool {
+pub(super) fn domain_allowed(host: &str, allowed: &[String]) -> bool {
     let host = host.to_ascii_lowercase();
     allowed.iter().any(|entry| {
         let entry = entry.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -603,6 +627,59 @@ fn collapse_blank_lines(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Allows every site but one, and notes which it was asked about.
+    #[derive(Default)]
+    struct Asks {
+        refused: &'static str,
+        sites: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SiteGate for Asks {
+        async fn refuses(&self, _url: &reqwest::Url, site: &str) -> Option<ToolOutcome> {
+            self.sites.lock().unwrap().push(site.to_string());
+            (site == self.refused).then(|| ToolOutcome::rejected("no"))
+        }
+    }
+
+    async fn check(url: &reqwest::Url, config: &BrowserConfig) -> Result<(), String> {
+        check_rules(url, config)?;
+        check_addresses(url, config).await
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_site_is_a_new_question() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Stay, leave, come back to where the answer is known, and leave.
+            let there = format!("http://localhost:{port}/c");
+            let back = format!("http://127.0.0.1:{port}/d");
+            for location in ["/b", &there, &back, "http://elsewhere.invalid/?q=secret"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let config = BrowserConfig { allow_private_networks: true, ..BrowserConfig::default() };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let args = serde_json::json!({ "url": format!("http://127.0.0.1:{port}/a") });
+        let gate = Asks { refused: "elsewhere.invalid", ..Asks::default() };
+        let out = fetch_url(&http, &config, &args, &gate, &CancellationToken::new()).await;
+        assert!(out.rejected, "{}", out.output);
+        let sites = gate.sites.lock().unwrap().clone();
+        let expected = [format!("127.0.0.1:{port}"), format!("localhost:{port}"), "elsewhere.invalid".into()];
+        assert_eq!(sites, expected);
+    }
+
     #[test]
     fn strips_tags_and_scripts() {
         let html = "<html><head><title>t</title><style>body{color:red}</style></head>\
@@ -655,13 +732,13 @@ mod tests {
     async fn refuses_loopback_and_bad_schemes() {
         let config = BrowserConfig::default();
         let url = reqwest::Url::parse("http://127.0.0.1:13305/v1/models").unwrap();
-        assert!(check_target(&url, &config).await.is_err());
+        assert!(check(&url, &config).await.is_err());
 
         let url = reqwest::Url::parse("file:///etc/passwd").unwrap();
-        assert!(check_target(&url, &config).await.is_err());
+        assert!(check(&url, &config).await.is_err());
 
         let url = reqwest::Url::parse("http://localhost/").unwrap();
-        assert!(check_target(&url, &config).await.is_err());
+        assert!(check(&url, &config).await.is_err());
     }
 
     #[test]
@@ -682,7 +759,7 @@ mod tests {
         };
         // Explicitly allowlisted, but still loopback: refused anyway.
         let url = reqwest::Url::parse("http://localhost:8080/").unwrap();
-        let error = check_target(&url, &config).await.unwrap_err();
+        let error = check(&url, &config).await.unwrap_err();
         assert!(error.contains("private or loopback"), "{error}");
     }
 
@@ -729,11 +806,11 @@ mod tests {
     async fn bracketed_ipv6_literals_are_inspected() {
         let config = BrowserConfig::default();
         let url = reqwest::Url::parse("http://[::1]:8080/").unwrap();
-        let error = check_target(&url, &config).await.unwrap_err();
+        let error = check(&url, &config).await.unwrap_err();
         assert!(error.contains("private or loopback"), "{error}");
 
         let url = reqwest::Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
-        assert!(check_target(&url, &config).await.is_err());
+        assert!(check(&url, &config).await.is_err());
     }
 
     #[tokio::test]
@@ -832,7 +909,7 @@ mod tests {
         let config = BrowserConfig { allow_private_networks: true, ..BrowserConfig::default() };
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let args = serde_json::json!({ "url": url });
-        let out = fetch_url(&http, &config, &args, &CancellationToken::new()).await;
+        let out = fetch_url(&http, &config, &args, &Asks::default(), &CancellationToken::new()).await;
         assert!(out.output.ends_with("def f():\n    if x:\n        return 1"), "{}", out.output);
     }
 }

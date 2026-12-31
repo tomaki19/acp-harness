@@ -156,7 +156,7 @@ pub async fn ask(
         ],
         tools: Vec::new(),
         stream: false,
-        temperature: Some(binding.llm.temperature.unwrap_or(0.0)),
+        temperature: binding.llm.temperature,
         token_limit: Some(TokenLimit::named(&binding.llm.max_tokens_field, MAX_ANSWER_TOKENS)),
         reasoning_effort: roles.reasoning_effort.clone(),
     };

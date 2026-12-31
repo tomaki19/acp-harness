@@ -15,7 +15,7 @@ pub async fn read_file(workspace: &Workspace, args: &Value) -> ToolOutcome {
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return ToolOutcome::err("missing required argument: path");
     };
-    let resolved = match workspace.resolve(path) {
+    let resolved = match workspace.resolve_to_read(path) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e.to_string()),
     };
@@ -58,7 +58,7 @@ pub async fn read_file(workspace: &Workspace, args: &Value) -> ToolOutcome {
 
 pub async fn list_dir(workspace: &Workspace, args: &Value) -> ToolOutcome {
     let requested = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let resolved = match workspace.resolve(requested) {
+    let resolved = match workspace.resolve_to_read(requested) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e.to_string()),
     };
@@ -136,13 +136,14 @@ fn list_into(
 pub async fn search_files(
     workspace: &Workspace,
     args: &Value,
+    with_secrets: bool,
     cancel: &CancellationToken,
 ) -> ToolOutcome {
     let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
         return ToolOutcome::err("missing required argument: pattern");
     };
     let requested = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let resolved = match workspace.resolve(requested) {
+    let resolved = match workspace.resolve_to_read(requested) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e.to_string()),
     };
@@ -158,9 +159,13 @@ pub async fn search_files(
     };
     let root = workspace.primary().to_path_buf();
     let token = cancel.clone();
+    // The user was asked about a place that was named itself.
+    let with_secrets = with_secrets || workspace.is_secret(&resolved);
+    let rules = workspace.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let mut hits = Vec::new();
+        let mut skipped = Vec::new();
         let walker = walkdir::WalkDir::new(&resolved)
             .max_depth(24)
             .follow_links(false)
@@ -175,6 +180,11 @@ pub async fn search_files(
                 break;
             }
             if !entry.file_type().is_file() {
+                continue;
+            }
+            if !with_secrets && rules.is_secret(entry.path()) {
+                let shown = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                skipped.push(shown.display().to_string());
                 continue;
             }
             let metadata = match entry.metadata() {
@@ -199,23 +209,31 @@ pub async fn search_files(
                         .display();
                     hits.push(format!("{shown}:{}:{}", number + 1, line.trim_end()));
                     if hits.len() >= max_results {
-                        return (hits, true);
+                        return (hits, true, skipped);
                     }
                 }
             }
         }
-        (hits, false)
+        (hits, false, skipped)
     })
     .await;
 
     match result {
-        Ok((hits, _)) if hits.is_empty() => {
-            ToolOutcome::ok(format!("no matches for /{pattern}/"))
-        }
-        Ok((hits, capped)) => {
+        Ok((hits, capped, skipped)) => {
             let mut text = hits.join("\n");
+            if hits.is_empty() {
+                text = format!("no matches for /{pattern}/");
+            }
             if capped {
                 text.push_str("\n… [result limit reached]");
+            }
+            if !skipped.is_empty() {
+                let shown = skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                text.push_str(&format!(
+                    "\n[{} file(s) that may hold secrets were not searched: {shown}. Name one as \
+                     the path if it is needed; the user is asked first]",
+                    skipped.len()
+                ));
             }
             ToolOutcome::ok(text)
         }
@@ -273,7 +291,7 @@ mod tests {
     #[tokio::test]
     async fn search_finds_matches_and_skips_binary() {
         let (_d, ws) = setup();
-        let out = search_files(&ws, &json!({ "pattern": "needle" }), &CancellationToken::new()).await;
+        let out = search_files(&ws, &json!({ "pattern": "needle" }), false, &CancellationToken::new()).await;
         assert!(!out.is_error);
         assert!(out.output.contains("nested/b.txt:1"), "{}", out.output);
     }
@@ -281,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn search_reports_no_matches() {
         let (_d, ws) = setup();
-        let out = search_files(&ws, &json!({ "pattern": "zzz" }), &CancellationToken::new()).await;
+        let out = search_files(&ws, &json!({ "pattern": "zzz" }), false, &CancellationToken::new()).await;
         assert!(!out.is_error);
         assert!(out.output.contains("no matches"));
     }

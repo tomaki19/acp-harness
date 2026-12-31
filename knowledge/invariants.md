@@ -5,7 +5,7 @@ description: Constraints that must hold. Each one exists because breaking it pro
 tags: [invariants, safety, must-read]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Why this file exists
@@ -97,16 +97,28 @@ handed to `sh`: `ls; rm -rf ~` shares a prefix with `ls`.
 "always" answer covers a command only in the directory it was given for. A peer's
 request is answered with an option the peer offered, never a wider one.
 
-Anything that can mutate state is gated: write, edit, delete, and execute. Reads
-and fetches are gated only under `approval = "always"`.
+Anything that can mutate state is gated: write, edit, delete, and execute.
+
+**Nothing leaves or reveals a secret unasked.** An injected instruction needs two
+steps to steal a key: read it, and send it out.
+
+- A fetch asks per site, *before* the name is looked up, because a lookup already
+  tells the name's owner something. A redirect to another site asks again; an open
+  redirect on an approved site would otherwise lead anywhere.
+- Reading a file that `is_secret_path` recognises asks. `search_files` skips such
+  files and names them. The name asked for and the name a link leads to both count.
+- `approval = "never"` asks nothing, and searches everything.
+
+**One question at a time.** Parallel subagents may ask for the same thing; the lock in
+`AcpApprover` lets the first answer settle it for all.
 
 # MCP servers
 
 - **Every call goes through the gate as `Execute`.** Annotations such as
   `readOnlyHint` are written by the server and decide nothing.
 - **Tool names start with `mcp__`**, so a server cannot replace a built-in tool.
-- **The harness's key is not passed on.** `HARNESS_API_KEY` is removed from a
-  server's environment.
+- **The harness's key is not passed on.** `HARNESS_API_KEY` is removed from the
+  environment of a server, and of a peer agent.
 - **A relative program is resolved where the harness runs, not in the workspace**, or
   a cloned repository could supply it.
 - **Servers end with the harness.** Closing their input is not enough for all of
@@ -132,8 +144,29 @@ The mount plan is the boundary, and two details in it are load-bearing:
 - The availability probe and the real invocation must share `mount_plan()`. A
   probe that builds a different sandbox than the one used is not a probe.
 
-**Credentials in `$HOME` are covered up.** The sandbox has no network by default,
-but command output goes to the model, so a readable key is a leaked key.
+**`$HOME` is hidden, not filtered.** It is an empty folder in which only
+`READABLE_IN_HOME` and `console.home_dirs` are mounted. Command output goes to the
+model, so a readable key is a leaked key, and a list of places to hide was never
+complete: it missed other agents' tokens, keyrings and shell histories. The list
+`HIDDEN_IN_HOME` is still needed for credentials inside a visible place
+(`.cargo/credentials.toml`) and for a workspace that contains the home.
+
+- `--remount-ro` of the empty home comes after every mount below it, or their mount
+  points cannot be made. Without it, a file written there would vanish silently.
+
+# Scored search
+
+The rules that keep `improve` honest and harmless:
+
+- **The user's files change only at the end**, through `write_file` and `remove_path`
+  with their normal approval, and not if they changed in the meantime.
+- **What scores is out of reach.** Attempts work in one copy, scores are taken in
+  another, and only the named files pass between them. Anything else that changes
+  while a score is taken ends the search.
+- **The harness reads and writes copies through `Tree::locate`.** It is not confined
+  like the commands in there, and an attempt may have put a link in place of a folder.
+- **Only what cannot leave the copy goes unasked** (`ScratchApprover`). MCP tools and
+  peers are not offered, and commands ask if they have a network.
 
 # Keys
 
@@ -146,14 +179,19 @@ but command output goes to the model, so a readable key is a leaked key.
 tool.** Command output is tail-heavy (two thirds), because a build failure is the
 last line and a head-only clamp turns a fixable failure into a mystery. Documents,
 file contents, and search hits are head-first, because the content is at the top
-and a footer is not worth the budget; they end with a note on how to page.
+and a footer is not worth the budget.
+
+**What is cut can still be read.** A file has `offset` and `limit`. Everything else is
+saved whole, and the gap says where. The folder is the one place outside the workspace
+that the reading tools reach (`Workspace::resolve_to_read`), for one session only.
 
 **Every result that enters history is bounded.** `ToolOutcome::clamp` covers what
 the registry runs, but `task`, `research`, `delegate`, and `consult` produce their
 answers in the agent loop and used to enter history at whatever size they had —
 a subagent's essay or a research digest was then re-sent on every request for the
-rest of the session. `clamp_produced_here` closes that hole with the same budget
-and a marker that does not promise a paging affordance the result lacks.
+rest of the session. `add_result` passes them through
+`ToolRegistry::shorten`, like the rest. No result takes more than an eighth of the
+model's window.
 
 # Context
 
@@ -168,6 +206,18 @@ already keeps its own results, because those results come *after* it — so the
 extra walk-back is both unnecessary and harmful. Only walking back over `tool`
 messages is correct. Pinned by `a_tool_only_run_can_still_be_compacted`, which
 fails on 81 messages with 40 tool exchanges if the extra loop returns.
+
+**What a split keeps is limited by size, not only by number.** Ten messages can be ten
+large files; then every step compacts again, with a model call each time. The tail gets
+half of the room below the threshold. The last exchange always stays whole.
+
+**The system prompt does not change between compactions.** Everything after a change
+loses the endpoint's cache. New notes are already in the history as the call that wrote
+them, so `shown_notes` follows `notes` only when messages are dropped or a session is
+loaded.
+
+**No field is forced on an endpoint.** The summariser, the decisions and `--check` send
+a temperature only if one is configured: some models refuse any but their own.
 
 **A split must not lose the task or open on an assistant message.** The latest user
 request goes back to the front of the history; strict chat templates also need a
@@ -203,6 +253,10 @@ otherwise, and the failure appears long after its cause.
 
 **An answer that was cut off is never a finished one.** Its tool calls are dropped,
 it is marked in the history, and a lost connection is not `EndTurn`.
+
+**Results stay in the order of the calls**, although neighbouring calls that only read,
+and `task`, run at the same time (`side_by_side`). Calls that change something, and MCP
+tools, run alone.
 
 **A batch of calls costs one iteration.** The budget counts model calls, so
 everything in one assistant message runs before the next request. Batching is

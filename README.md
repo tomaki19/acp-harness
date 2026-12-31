@@ -143,9 +143,17 @@ Two mechanisms keep a long run alive inside a fixed window:
   handover note and dropped. The split point never lands inside a tool
   exchange, so an assistant message with `tool_calls` is never separated from
   its results.
+  At most `limits.keep_recent_messages` stay, and fewer if they are large.
 - **Externalised notes.** The agent maintains its own dense notes via
-  `update_notes`. They live outside the message list and are re-injected into
-  the system prompt every turn, so compaction cannot lose them.
+  `update_notes`. They live outside the message list, so compaction cannot lose
+  them. New notes enter the system prompt when messages are dropped; until then
+  the prompt stays as it is, and the endpoint can reuse its cache.
+- **Saved output.** Output of commands, pages, searches, MCP tools and subagents
+  that is too long to show is saved in full (up to 4 MiB per stream), and the
+  model is told where. It can page through the file, search it, or process it with
+  a command. The files are next to the transcripts, are readable by their own
+  session only, and are removed a week after a session last wrote one. With
+  `session.persist = false` nothing is saved.
 
 ### Project instructions and skills
 
@@ -262,7 +270,7 @@ interchangeable:
 
 `delegate` speaks ACP as a client: it spawns the peer, prompts it, and returns
 its final answer. The peer's permission requests are relayed to this session's
-approver, so delegating cannot launder consent. Peers are configured
+approver, so delegating cannot launder consent. `HARNESS_API_KEY` is not passed on. Peers are configured
 explicitly — never discovered — because a delegated run may spend money:
 
 ```toml
@@ -295,7 +303,39 @@ exploration whose detail the parent does not need. Depth is bounded by
 `limits.subagent_depth`. A subagent that runs out of budget or is cancelled is
 reported as **incomplete** rather than as a success, because a partial answer
 presented as a finished one is exactly the fabricated-report failure mode these
-systems fall into.
+systems fall into. Several `task` calls in one response run at the same time, up to
+`research.concurrency`.
+
+### Scored search (autoresearch)
+
+`improve` is for results that a command can measure: a benchmark, a count of
+failures, a size. The model names a goal, a score command, whether higher or lower
+is better, and the files that may change. Then
+
+1. the harness makes two copies of the workspace and scores it as it is,
+2. a fresh subagent makes one attempt in the first copy, starting from the best so
+   far and knowing the earlier attempts and their scores,
+3. the harness moves only the named files to the second copy and scores it there,
+4. after the last attempt, or three in a row without a better score, the best is
+   written to the workspace.
+
+You are asked once before it starts, and again, with a diff, before a file of yours
+changes. In between, writes and commands in the scratch copy do not ask, since they
+cannot leave it; with `console.allow_network = true` commands still do. Files that
+usually hold secrets and `.git` are not copied.
+
+Attempts cannot reach the copy that is scored, a score command that runs one of the
+changeable files is refused, and the search ends if anything else changes while a
+score is taken. That does not make a score honest: code can still recognise what
+measures it. Read the diff. Each attempt costs a full subagent run.
+
+```toml
+[improve]
+enabled = true
+max_attempts = 8
+attempt_timeout_secs = 900        # one attempt, and one run of the score command
+max_copy_bytes = 2147483648
+```
 
 ### Tools
 
@@ -311,6 +351,7 @@ systems fall into.
 | `delegate` | hand work to a different ACP agent |
 | `consult` | ask the advisor of a virtual model |
 | `research` | parallel fan-out over several questions |
+| `improve` | scored attempts in a scratch copy, of which the best is kept |
 
 ## Safety model
 
@@ -328,8 +369,14 @@ target.
 | policy | prompts for |
 | --- | --- |
 | `never` | nothing |
-| `on_write_or_execute` (default) | writes, edits, deletions, commands, and MCP tools |
-| `always` | everything, including reads and fetches |
+| `on_write_or_execute` (default) | writes, edits, deletions, commands, MCP tools, fetches, and reading files that usually hold secrets |
+| `always` | everything, including every read and each fetched page |
+
+A fetch can carry data out in its address, so it asks per site: "allow for this
+session" covers the whole host, and a redirect to another one is a new question.
+Hosts listed in `browser.allowed_domains` do not ask. Files such as `.env`, `*.pem`
+or `credentials.json` are recognised by name. `search_files` leaves them out and says
+so. A command you approve or allowlist can still read them.
 
 The command allowlist is **empty by default**, and allowlisting is strict: any
 shell metacharacter, newline, quote, or backslash disqualifies a command line. A
@@ -354,7 +401,7 @@ mount plan that is the actual boundary:
 | --- | --- |
 | `/usr`, `/etc`, `/opt` | read-only |
 | workspace roots | read-write |
-| `$HOME` | read-only, **not** writable; credential folders (`.ssh`, `.gnupg`, `.aws`, `.kube`, …), `.netrc`, and the harness's own configuration and transcripts are hidden |
+| `$HOME` | hidden, except for the workspace and toolchains such as `~/.cargo`, `~/.nvm` and `~/.local/bin`, which are read-only. Add more with `console.home_dirs` |
 | `/tmp`, `/var/tmp`, `/run` | fresh tmpfs — host sockets such as `/run/docker.sock` and the session D-Bus bus are absent |
 | namespaces | all unshared by default, so no network |
 | lifetime | `--die-with-parent`, so nothing outlives the harness |
@@ -374,9 +421,9 @@ These are real and should not be papered over.
   disabled rather than unsandboxed. Inside the sandbox, loopback is down (all
   namespaces are unshared), so a test that binds `127.0.0.1` will fail; set
   `console.allow_network = true` if a project needs local sockets.
-- **Toolchains outside the mount plan are unreachable.** `$HOME` is
-  read-only, so installs into it fail; a toolchain shadowed by a mount in a
-  non-standard location may not be found.
+- **Toolchains outside the mount plan are unreachable.** Only well-known folders
+  under `$HOME` are visible; name others in `console.home_dirs`. They are
+  read-only, so installs into them fail.
 - **Approval narrows the race window without closing it.** A resolved path's
   device and inode are recorded, and re-checked immediately before the write,
   edit, or delete, so a swapped symlink or a replaced file is refused. A race
@@ -422,7 +469,7 @@ scripts/package.sh             # release build + installable .tar.gz in dist/
 
 Releases are built by CI: pushing a `v*` tag runs the tests, packages the
 tarball, and publishes a GitHub release with it and its checksum
-(`git tag v0.1.0 && git push origin v0.1.0`). Pushes to `main` and PRs run the
+(`git tag v0.2.0 && git push origin v0.2.0`). Pushes to `main` and PRs run the
 same tests and packaging without publishing.
 
 ## License

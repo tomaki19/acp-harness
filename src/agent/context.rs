@@ -20,6 +20,11 @@ pub struct ConversationState {
     pub messages: Vec<Message>,
     /// Dense notes the agent maintains for itself. Survives compaction.
     pub notes: Option<String>,
+    /// The notes as the system prompt shows them. Brought up to date only when
+    /// messages are dropped: until then the call that wrote the newer notes is
+    /// in the history, and a changed prompt would lose the endpoint's cache of
+    /// everything after it.
+    pub shown_notes: Option<String>,
     /// Rolling summary of messages that were compacted away.
     pub summary: Option<String>,
     /// Subdirectories whose project instructions are in force, so they still
@@ -131,8 +136,13 @@ pub async fn maybe_compact(
         return Ok(Compaction::NotNeeded);
     }
 
+    // The kept messages get half of the room, so that the next few steps fit
+    // before it is needed again. Without a trigger the endpoint refused the
+    // request, and half of what it was is the best guess.
+    let room = if trigger > 0 { trigger } else { used };
     let keep = limits.keep_recent_messages.max(2);
-    let split = safe_split_index(&state.messages, keep);
+    let split =
+        safe_split_index(&state.messages, keep, room.saturating_sub(fixed_overhead) / 2);
     if split == 0 {
         return Ok(Compaction::NotNeeded);
     }
@@ -182,6 +192,7 @@ pub async fn maybe_compact(
         state.messages.insert(0, opening);
     }
     state.summary = Some(summary.clone());
+    state.shown_notes = state.notes.clone();
     Ok(Compaction::Compacted { dropped: dropped_count, summary_len: summary.len() })
 }
 
@@ -230,10 +241,10 @@ pub fn is_context_overflow(error: &anyhow::Error) -> bool {
 ///
 /// A `tool` message is only meaningful next to the assistant message that
 /// requested it, so the boundary never lands inside a tool exchange.
-fn safe_split_index(messages: &[Message], keep: usize) -> usize {
-    if messages.len() <= keep {
-        return 0;
-    }
+///
+/// At most `keep` messages stay, and fewer if they take more than `max_tokens`:
+/// ten messages can be ten large files. The last exchange always stays.
+fn safe_split_index(messages: &[Message], keep: usize, max_tokens: usize) -> usize {
     // Walk back off any tool results: a `tool` message is only meaningful next
     // to the assistant message that requested it, so the kept tail must not
     // open on one.
@@ -243,9 +254,16 @@ fn safe_split_index(messages: &[Message], keep: usize) -> usize {
     // those results come after it, so stepping over them is unnecessary — and on
     // a tool-heavy run every boundary is a tool exchange, which walks the index
     // all the way to 0 and makes compaction impossible.
-    let mut index = messages.len() - keep;
+    let mut index = messages.len().saturating_sub(keep);
     while index > 0 && messages[index].role == "tool" {
         index -= 1;
+    }
+    let mut tokens: usize = messages[index..].iter().map(Message::estimated_tokens).sum();
+    while tokens > max_tokens {
+        let next = (index + 1..messages.len()).find(|&next| messages[next].role != "tool");
+        let Some(next) = next else { break };
+        tokens -= messages[index..next].iter().map(Message::estimated_tokens).sum::<usize>();
+        index = next;
     }
     index
 }
@@ -290,8 +308,9 @@ async fn summarise(
         // The summariser talks to the same endpoint as the agent, so it must
         // respect the same request shape. Hardcoding `max_tokens` here meant
         // every endpoint that requires `max_completion_tokens` silently fell
-        // back to the mechanical digest.
-        temperature: Some(settings.temperature.unwrap_or(0.0)),
+        // back to the mechanical digest, and so did a temperature of 0 with
+        // models that accept only their default.
+        temperature: settings.temperature,
         token_limit: Some(crate::llm::TokenLimit::named(
             settings.max_tokens_field,
             settings.max_tokens,
@@ -313,7 +332,8 @@ fn render_for_summary(message: &Message) -> String {
     if let Some(content) = &message.content
         && !content.trim().is_empty()
     {
-        out.push_str(&format!("\n{}", truncate(content, 4000)));
+        // Both ends: the reason of a failure is in the last lines.
+        out.push_str(&format!("\n{}", super::advise::clip(content, 4000)));
     }
     if let Some(calls) = &message.tool_calls {
         for call in calls {
@@ -404,7 +424,7 @@ mod tests {
             Message::assistant("answer"),
         ];
         // keep=2 would land on the tool result; it must move back.
-        let index = safe_split_index(&messages, 2);
+        let index = safe_split_index(&messages, 2, usize::MAX);
         assert!(index <= 1, "index {index}");
         assert_ne!(messages[index].role, "tool");
     }
@@ -412,7 +432,46 @@ mod tests {
     #[test]
     fn split_of_short_history_is_zero() {
         let messages = vec![Message::user("a")];
-        assert_eq!(safe_split_index(&messages, 10), 0);
+        assert_eq!(safe_split_index(&messages, 10, usize::MAX), 0);
+    }
+
+    #[test]
+    fn the_kept_tail_is_limited_by_size_too() {
+        let mut messages = vec![Message::user("go")];
+        for i in 0..5 {
+            messages.push(assistant_with_calls(&format!("c{i}")));
+            messages.push(Message::tool_result(format!("c{i}"), "x".repeat(4000)));
+        }
+        assert_eq!(safe_split_index(&messages, 10, usize::MAX), 1);
+        // Two results of about 1000 tokens fit, three do not.
+        assert_eq!(safe_split_index(&messages, 10, 2500), 7);
+        // Also when there are fewer messages than would be kept.
+        assert_eq!(safe_split_index(&messages, 50, 2500), 7);
+        // The last exchange stays whole, however large.
+        assert_eq!(safe_split_index(&messages, 10, 0), 9);
+    }
+
+    #[test]
+    fn the_summariser_sees_the_end_of_a_long_result() {
+        let log = format!("$ make{}error: missing symbol", " ok".repeat(4000));
+        let shown = render_for_summary(&Message::tool_result("c", log));
+        assert!(shown.contains("$ make") && shown.contains("error: missing symbol"));
+        assert!(shown.len() < 4200);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_shows_new_notes_only_after_compaction() {
+        let mut state = ConversationState::new();
+        state.shown_notes = Some("old".into());
+        state.notes = Some("new".into());
+        state.push(Message::user("go"));
+        for i in 0..20 {
+            state.push(assistant_with_calls(&format!("c{i}")));
+            state.push(Message::tool_result(format!("c{i}"), "output"));
+        }
+        assert_eq!(state.shown_notes.as_deref(), Some("old"));
+        assert!(matches!(compact_all(&mut state).await, Compaction::Compacted { .. }));
+        assert_eq!(state.shown_notes.as_deref(), Some("new"));
     }
 
     #[test]
@@ -423,7 +482,7 @@ mod tests {
             Message::user("c"),
             Message::assistant("d"),
         ];
-        assert_eq!(safe_split_index(&messages, 2), 2);
+        assert_eq!(safe_split_index(&messages, 2, usize::MAX), 2);
     }
 
     #[test]
@@ -436,7 +495,7 @@ mod tests {
             messages.push(Message::tool_result(format!("c{i}"), "output"));
         }
         for keep in [4usize, 10] {
-            let index = safe_split_index(&messages, keep);
+            let index = safe_split_index(&messages, keep, usize::MAX);
             assert!(
                 index > 0,
                 "keep={keep}: split 0 on {} messages makes compaction impossible",
@@ -455,7 +514,7 @@ mod tests {
             messages.push(Message::tool_result(format!("c{i}"), "output"));
         }
         for keep in 2..messages.len() {
-            let index = safe_split_index(&messages, keep);
+            let index = safe_split_index(&messages, keep, usize::MAX);
             assert_ne!(messages[index].role, "tool", "keep={keep}");
         }
     }
@@ -639,11 +698,9 @@ mod tests {
         // Only the request lies before the split, and it would be put back.
         let mut state = ConversationState::new();
         state.push(Message::user("THE TASK"));
-        for step in 0..5 {
-            state.push(assistant_with_calls(&format!("c{step}")));
-            state.push(Message::tool_result(format!("c{step}"), "output"));
-        }
+        state.push(assistant_with_calls("c1"));
+        state.push(Message::tool_result("c1", "output"));
         assert_eq!(compact_all(&mut state).await, Compaction::NotNeeded);
-        assert_eq!(state.messages.len(), 11);
+        assert_eq!(state.messages.len(), 3);
     }
 }

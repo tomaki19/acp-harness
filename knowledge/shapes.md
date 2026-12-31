@@ -1,12 +1,12 @@
 ---
 type: Design Mapping
 title: Eight shapes coverage
-description: How each of Yacine Mahdid's eight agent shapes is implemented in acp-harness, and which source file carries it.
+description: How far acp-harness implements each of Yacine Mahdid's eight agent shapes, judged against what the talk means by them.
 resource: https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended
 tags: [design, shapes, reference]
 generated:
-  by: process:okf-migrate
-  at: 2026-12-29T18:26:00Z
+  by: claude-code/opus-5.6
+  at: 2026-12-31T09:57:00Z
 sources:
   - resource: "https://ai.engineer/talks/QMtY2ZVLyUY-agent-shapes-from-long-horizon-open-ended"
     title: "Agent Shapes: From Long-Horizon to Open-Ended \u2014 Yacine Mahdid"
@@ -21,7 +21,7 @@ The talk's diagram places eight shapes around a five-box harness loop
 
 | Shape | Where it sits |
 |---|---|
-| Continual harness | Top: the long horizon the whole harness exists to serve |
+| Continual harness | Top: around the whole loop |
 | Externalized context | Input to Context |
 | Compaction | Input to Context |
 | Sandbox as harness | Input to Result |
@@ -32,35 +32,39 @@ The talk's diagram places eight shapes around a five-box harness loop
 
 # Coverage in this codebase
 
-| Shape | Status | Implementation |
-|---|---|---|
-| Continual harness | done | `agent/session.rs` — transcripts persist to `$XDG_STATE_HOME/acp-harness/sessions`, `session/load` resumes after process exit |
-| Externalized context | done | `agent/prompt.rs` + `update_notes` tool — dense notes live outside the message list and are re-injected into the system prompt each turn |
-| Compaction | done | `agent/context.rs` — summarise old messages when estimated usage passes `compact_threshold`, never splitting a tool exchange |
-| Sandbox as harness | done | `tools/shell.rs` — bubblewrap with a read-only system, read-write workspace, fresh `/tmp` and `/run`, all namespaces unshared |
-| Orchestrator and workers | done | `task` tool — a subagent with its own context, bounded by `limits.subagent_depth` |
-| Agent-to-agent communication | done | `acp_client.rs` — `delegate` prompts another ACP agent as a peer process |
-| Code as the interface | done | `run_command` — the model writes and executes code rather than calling a bespoke API per action |
-| Brute force auto research | done | `agent/mod.rs` — `research` fans out model-written sub-questions in parallel and collates the answers |
+Judged against what the talk means by each name, not against whether a feature with
+a similar name exists.
 
-# What "done" does not mean
+| Shape | What the talk means | Here | Carried by |
+|---|---|---|---|
+| Compaction | Making room, at the right time | mostly | `agent/context.rs` |
+| Externalized context | Material kept outside, of which slices are fetched | mostly | Saved tool output (`ToolRegistry::shorten`), notes |
+| Sandbox as harness | Permissions define the task | mostly | `tools/shell.rs`, `policy.rs` |
+| Orchestrator and workers | A fresh context per job | mostly | `task`, `research`, run in parallel |
+| Brute force auto research | Repeated scored search that keeps the best | yes | `agent/improve.rs` |
+| Agent-to-agent communication | Agents working through shared records | partly | `acp_client.rs` |
+| Code as the interface | The model writes code that calls tools, and reuses it | partly | `run_command` |
+| Continual harness | The agent improves its own harness from its logs | no, on purpose | – |
 
-Each shape is implemented at the level of a working feature, not a polished one.
-The gaps that remain are listed in [state](/state.md) and
-[open questions](/operations/open-questions.md). Specifically:
+# Where they fall short
 
-- **Externalized context** notes are a single blob the model rewrites wholesale,
-  not a structured store with retrieval.
-- **Compaction** triggers on a character-based token estimate, not a real
-  tokeniser. The estimate now includes the system prompt and tool schemas, and a
-  provider overflow error forces one retry, but it is still a heuristic.
-- **Orchestrator and workers** subagents cannot themselves delegate past
-  `subagent_depth`, and there is no shared scratchpad between siblings.
-- **Agent-to-agent** delegation is off by default: `delegate.peers` is empty, so
-  the `delegate` tool is not advertised until a peer is configured.
-- **Brute force research** folds branch answers that say the same thing (case
-  and whitespace aside) and says so in the header, but it has no semantic
-  ranking; strong and weak branches still count equally.
+- **Compaction** happens at a size, not at a good moment such as the end of a step.
+- **Externalized context** covers what was too long to show. Notes are one text that
+  is rewritten as a whole, without retrieval.
+- **Orchestrator and workers**: siblings share nothing but the workspace. Running
+  them side by side saves time, not tokens.
+- **Auto research** (`improve`) follows one line, always from the best so far. It does
+  not try several directions at once. `research` is a different thing: it fans out
+  questions, without a score and without a second round.
+- **Agent-to-agent** is one request and one answer. There is no shared record, and the
+  talk warns that a second agent's approval is weak evidence. Off until a peer is
+  configured.
+- **Code as the interface**: commands can process files and saved output, but cannot
+  call the harness's tools.
+- **Continual harness**: sessions survive a restart, which earlier versions of this
+  page took for this shape. An agent that edits its own harness was left out. It needs
+  a locked part of the prompt, a way back, and a measure that it cannot game, and
+  the talk itself names reward hacking as its risk.
 
 # Reading the talk's loop against the code
 

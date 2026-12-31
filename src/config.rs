@@ -23,6 +23,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub delegate: DelegateConfig,
     pub research: ResearchConfig,
+    pub improve: ImproveConfig,
     pub limits: Limits,
     pub console: ConsoleConfig,
     pub browser: BrowserConfig,
@@ -287,7 +288,8 @@ impl Default for Limits {
 pub enum ApprovalPolicy {
     /// Never ask. Intended for tests only.
     Never,
-    /// Ask for every mutating or executing operation.
+    /// Ask before writing, deleting, or running something, before the first
+    /// fetch from a site, and before reading a file that usually holds secrets.
     #[default]
     OnWriteOrExecute,
     /// Ask for everything, including reads and fetches.
@@ -307,6 +309,9 @@ pub struct ConsoleConfig {
     /// When false (the default) commands run inside a bubblewrap sandbox with
     /// every namespace unshared, so they have no network at all.
     pub allow_network: bool,
+    /// More places under the home directory that commands may read, relative to
+    /// it. Toolchain folders are readable anyway, everything else is hidden.
+    pub home_dirs: Vec<PathBuf>,
     /// Wall-clock cap for a single command; falls back to `limits.command_timeout_secs`.
     pub timeout_secs: Option<u64>,
     /// How long to wait for the user to answer an approval prompt. On timeout
@@ -321,6 +326,7 @@ impl Default for ConsoleConfig {
             approval: ApprovalPolicy::OnWriteOrExecute,
             allowlist: Vec::new(),
             allow_network: false,
+            home_dirs: Vec::new(),
             timeout_secs: None,
             approval_timeout_secs: 600,
         }
@@ -331,7 +337,8 @@ impl Default for ConsoleConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct BrowserConfig {
     pub enabled: bool,
-    /// Host suffixes allowed as targets. Empty means "any public host".
+    /// Host suffixes allowed as targets, which are then fetched without asking.
+    /// Empty means "any public host", each after a question.
     pub allowed_domains: Vec<String>,
     pub max_bytes: usize,
     pub timeout_secs: u64,
@@ -428,6 +435,30 @@ impl Default for ResearchConfig {
             concurrency: 4,
             branch_timeout_secs: 240,
             branch_excerpt_chars: 1200,
+        }
+    }
+}
+
+/// Repeated attempts at a better score, of which the best is kept.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImproveConfig {
+    pub enabled: bool,
+    /// Most attempts one `improve` call may make. Each is a subagent run.
+    pub max_attempts: usize,
+    /// Wall-clock cap for one attempt, and for one run of the score command.
+    pub attempt_timeout_secs: u64,
+    /// Largest workspace that is copied for the attempts, without `.git`.
+    pub max_copy_bytes: u64,
+}
+
+impl Default for ImproveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_attempts: 8,
+            attempt_timeout_secs: 900,
+            max_copy_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }

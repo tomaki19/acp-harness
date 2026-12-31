@@ -67,6 +67,9 @@ pub async fn delegate(
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .current_dir(cwd)
+        // The harness's own key. A peer has its own configuration.
+        .env_remove("HARNESS_API_KEY")
+        .process_group(0)
         .stdin(ProcessStdio::piped())
         .stdout(ProcessStdio::piped())
         // The peer's stderr is discarded: it belongs to the peer, and leaking it
@@ -75,6 +78,8 @@ pub async fn delegate(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawning peer agent {command}"))?;
+    // Ends what the peer started, too, also when this future is dropped.
+    let _group = child.id().and_then(|id| i32::try_from(id).ok()).map(crate::mcp::Group::new);
 
     let stdin = child.stdin.take().context("peer stdin unavailable")?;
     let stdout = child.stdout.take().context("peer stdout unavailable")?;
@@ -327,8 +332,10 @@ for line in sys.stdin:
             return; // no python3 in this environment
         };
         let outcome = delegate(
-            peer.to_str().unwrap(),
-            &[],
+            // Not the script itself: a process that another test starts right
+            // now can still hold it open for writing.
+            "python3",
+            &[peer.display().to_string()],
             Path::new("/tmp"),
             "say hi",
             Arc::new(crate::tools::AutoApprover(true)),

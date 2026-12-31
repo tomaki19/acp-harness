@@ -6,7 +6,7 @@ resource: src/tools/
 tags: [tools, module, safety]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Files
@@ -22,35 +22,36 @@ generated:
 
 | Tool | Kind | Gated? |
 |---|---|---|
-| `read_file` | read, paged by `offset`/`limit` | only under `approval = "always"` |
+| `read_file` | read, paged by `offset`/`limit` | for files that may hold secrets; all under `approval = "always"` |
 | `list_dir` | read, optionally recursive | only under `always` |
-| `search_files` | content search | only under `always` |
+| `search_files` | content search; skips files that may hold secrets | when such a file is named as the path; all under `always` |
 | `write_file` | create or overwrite, makes parents | yes |
 | `edit_file` | exact string replacement, `replace_all` | yes |
 | `remove_path` | unlink or recursive delete | yes |
 | `run_command` | shell inside the sandbox | yes |
-| `fetch_url` | HTTP GET reduced to text | only under `always` |
+| `fetch_url` | HTTP GET reduced to text | per site, unless in `browser.allowed_domains`; per page under `always` |
 | `mcp__server__tool` | a tool of a client's [MCP server](/modules/mcp.md) | yes, as `Execute`; "always" covers the same arguments only |
 | `skill` | read a skill or its bundled files, paged; offered only when a skill exists | only under `always` |
 | `update_notes` | handled by the agent, not the registry | no |
 | `task` | subagent, handled by the agent | no |
 | `delegate` | ACP peer, handled by the agent | no |
 | `research` | parallel fan-out, handled by the agent | no |
+| `improve` | scored attempts in a scratch copy, handled by the agent; top level only | once to start, then per changed file |
 | `consult` | asks the advisor of a virtual model; added by the agent only when there is one | no |
 
 `ToolOutcome::rejected` marks a refusal by the user, which is an error for the model
 but not a failure for stuck detection.
 
-`execute` returns `unknown tool` for anything else, and the four agent-handled
+`execute` returns `unknown tool` for anything else, and the agent-handled
 tools refuse to run through the registry so they cannot be called twice.
 
 # The approval gate
 
 ```rust
-async fn gate(&self, action, tool_call_id, title, detail, allowlisted) -> Option<String>
+async fn gate(&self, request: ApprovalRequest, trusted: bool) -> Option<String>
 ```
 
-Returns `Some(reason)` when denied. `needs_approval(policy, action, allowlisted)`
+Returns `Some(reason)` when denied. `needs_approval(policy, action, trusted)`
 decides; see [policy](/modules/policy.md#approval-policy). The `detail` JSON is
 shown to the user, so it must name the *real* target — which is why a resolved
 path is what gets checked, and why `verify_unchanged` runs after the wait.
@@ -61,7 +62,12 @@ accept-edits skips the prompt for edits. See
 
 # `ToolOutcome::clamp`
 
-Every result is clamped to `limits.max_tool_output_bytes` (32 KiB default).
+Every result is clamped to `output_limit()`: `limits.max_tool_output_bytes` (32 KiB
+default), or half the context window's number of tokens in bytes if that is less.
+`ToolRegistry::shorten` first saves the whole result as `<session
+store>/outputs/<session id>/<n>.txt` and names that file in the gap. At most 40 files
+stay per session, and folders not used for a week are removed. `read_file` and `skill`
+are not saved, since they can be paged.
 
 **It keeps head and tail, and the share depends on the tool** (`Tail::Heavy`,
 `Tail::Light`, or `Tail::Unpaged`):
@@ -69,8 +75,8 @@ Every result is clamped to `limits.max_tool_output_bytes` (32 KiB default).
 | Tool | Strategy | Why |
 |---|---|---|
 | `run_command` | tail-heavy, two thirds | A build failure is the last line; head-only truncation turns a fixable failure into a mystery |
-| everything else | head-first, a quarter tail | A page or file's content is at the top; a footer is not worth the budget. These end with a note on how to page |
-| `mcp__…` | as above, without the note | There is no offset to continue from |
+| `read_file`, `skill` | head-first, a quarter tail | Content is at the top. These end with a note on how to page |
+| everything else | as above, without the note | There is no offset to continue from; the saved file is named instead |
 
 Boundaries are adjusted to UTF-8 character boundaries, and the gap is marked with
 `… [N bytes omitted] …`.
@@ -90,12 +96,17 @@ containment is enforced once. See [policy](/modules/policy.md).
 
 # Console tool
 
-`run_command(command, cwd, roots, timeout_secs, allow_network, cancel)` runs
-`bwrap … sh -c <command>`. The exact command line the user approved is what runs —
+`run_command(Run, cancel)` runs `bwrap … sh -c <command>` and reports it; `execute` is the
+same without the report, for the score command of `improve`. The exact command line the user approved is what runs —
 no rewriting.
 
-Output is bounded while it is read (`capture`): each stream keeps its start and end
-up to `limits.max_tool_output_bytes` and says how much there was, so an endless
+`HOME` is the working folder, so that tools do not write elsewhere. `RUSTUP_HOME` and
+`CARGO_HOME` point at the real ones; with a network `CARGO_HOME` does not, because cargo
+could not write its downloads there. `~/.cargo/bin`, `~/.local/bin` and `~/go/bin` are
+added to `PATH`, which a client started from the desktop often lacks.
+
+Output is bounded while it is read (`capture`): each stream keeps its start and end, up
+to 2 MiB each if they can be saved, and says how much there was, so an endless
 printer cannot exhaust memory.
 
 ## Mount plan
@@ -106,7 +117,8 @@ printer cannot exhaust memory.
 | `/bin`, `/sbin`, `/lib` | `--symlink` to `/usr/…` — never `--ro-bind` |
 | `/lib64`, `/lib32` | `--symlink` when the target exists; `/lib64` is required or nothing executes |
 | workspace roots | read-write |
-| `$HOME` | read-only, or as writable as the root that contains it. In both cases `HIDDEN_IN_HOME`, the harness's config folder and its session store are covered up |
+| `$HOME` | empty and read-only, with `READABLE_IN_HOME` and `console.home_dirs` in it. As writable as a root that contains it. In both cases `HIDDEN_IN_HOME`, the harness's config folder and its session store cannot be seen |
+| the session's saved output | read-only |
 | `/tmp`, `/run`, `/var/tmp` | fresh tmpfs — host sockets are absent |
 | `/proc`, `/dev` | private |
 | namespaces | `--unshare-all` by default (no network); with `allow_network`, still user/pid/ipc/uts |
@@ -126,6 +138,7 @@ no unsandboxed fallback.
 | Addresses | every resolved address must be public unless `allow_private_networks` |
 | Connect-time | the client's own `dns_resolver` applies the same rule, so a rebinding answer is refused; proxy discovery is off |
 | IPv6 | only `2000::/3` minus special ranges; NAT64, 6to4, Teredo and IPv4-mapped unwrapped |
+| Consent | `SiteGate`, before the lookup, for the first site and each other one a redirect leads to |
 | Redirects | followed manually so every hop is re-checked, capped by `max_redirects` |
 | Size and time | `max_bytes` (2 MiB) and `timeout_secs` (30) |
 | Content type | HTML is reduced to text, keeping `<pre>` indentation; other text is returned as it is; non-text types are refused |

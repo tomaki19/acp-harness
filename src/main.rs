@@ -217,7 +217,7 @@ async fn check_endpoint(config: Config) -> ExitCode {
         tools: Vec::new(),
         stream: true,
         reasoning_effort: None,
-        temperature: Some(0.0),
+        temperature: config.llm.temperature,
         token_limit: Some(acp_harness::llm::TokenLimit::named(
             &config.llm.max_tokens_field,
             64,
@@ -261,7 +261,7 @@ async fn check_endpoint(config: Config) -> ExitCode {
         )],
         stream: true,
         reasoning_effort: None,
-        temperature: Some(0.0),
+        temperature: config.llm.temperature,
         token_limit: Some(acp_harness::llm::TokenLimit::named(
             &config.llm.max_tokens_field,
             // Room for a model that reasons before it calls.
@@ -372,20 +372,26 @@ subagent_depth = 2
 
 [console]
 # never | on_write_or_execute | always
+# on_write_or_execute also asks before fetching from a site, and before reading
+# a file that usually holds secrets, such as .env.
 approval = "on_write_or_execute"
 # Commands that skip approval. Deliberately empty: the line is handed to `sh`,
 # so anything here runs unattended, and prefix matching is not a safety
-# boundary. `rg --pre=./x` runs a program, and `cat` can read the read-only
-# toolchain under $HOME that is visible inside the sandbox. Add only commands
-# whose arguments cannot make them do more than their name suggests.
+# boundary. `rg --pre=./x` runs a program, and `cat` prints the workspace's
+# .env. Add only commands whose arguments cannot make them do more than their
+# name suggests.
 allowlist = []
 # false runs commands inside a bubblewrap sandbox with no network at all.
 allow_network = false
+# Commands see none of your home directory but the workspace and toolchains such
+# as ~/.cargo and ~/.nvm. Add what else they need to read, relative to it.
+home_dirs = []
 # timeout_secs = 120
 
 [browser]
 enabled = true
-# Empty means "any public host".
+# Listed hosts are fetched without asking. Empty means "any public host", each
+# after a question.
 allowed_domains = []
 max_bytes = 2097152
 timeout_secs = 30
@@ -415,6 +421,16 @@ max_branches = 4
 concurrency = 4
 branch_timeout_secs = 240
 branch_excerpt_chars = 1200
+
+[improve]
+# Repeated attempts at a better score, made in a scratch copy of the workspace.
+# A command measures each one, and only the best is written back.
+enabled = true
+max_attempts = 8
+# For one attempt, and for one run of the score command.
+attempt_timeout_secs = 900
+# Largest workspace to copy, without .git.
+max_copy_bytes = 2147483648
 
 [workspace]
 # Additional directories tools may access, beyond the session cwd.

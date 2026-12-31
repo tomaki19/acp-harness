@@ -15,6 +15,9 @@ use crate::config::ApprovalPolicy;
 #[derive(Debug, Clone)]
 pub struct Workspace {
     roots: Vec<PathBuf>,
+    /// A folder that can be read but is not part of the workspace. It need not
+    /// exist yet.
+    readable: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -36,7 +39,36 @@ impl Workspace {
         if roots.is_empty() {
             bail!("no usable workspace roots");
         }
-        Ok(Self { roots })
+        Ok(Self { roots, readable: None })
+    }
+
+    /// Also lets [`Workspace::resolve_to_read`] into `folder`.
+    pub fn with_readable(mut self, folder: Option<PathBuf>) -> Self {
+        self.readable = folder;
+        self
+    }
+
+    /// As [`Workspace::resolve`], for a path that is only read.
+    pub fn resolve_to_read(&self, requested: &str) -> Result<PathBuf> {
+        if let Some(folder) = self.readable.as_ref().and_then(|folder| folder.canonicalize().ok())
+            && Path::new(requested).is_absolute()
+        {
+            match Path::new(requested).canonicalize() {
+                Ok(real) if real.starts_with(&folder) => return Ok(real),
+                Err(_) if Path::new(requested).starts_with(&folder) => {
+                    bail!("{requested} is no longer kept; run what produced it again");
+                }
+                _ => {}
+            }
+        }
+        self.resolve(requested)
+    }
+
+    /// Whether a resolved path looks like it holds secrets. Folders above the
+    /// workspace do not count.
+    pub fn is_secret(&self, path: &Path) -> bool {
+        let inside = self.roots.iter().find_map(|root| path.strip_prefix(root).ok());
+        is_secret_path(inside.unwrap_or(path))
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -334,17 +366,6 @@ pub enum Action {
     Fetch,
 }
 
-impl Action {
-    /// Whether this action mutates or executes anything outside the process.
-    pub fn is_mutating(self) -> bool {
-        matches!(self, Action::Write | Action::Delete | Action::Execute)
-    }
-
-    pub fn is_execute(self) -> bool {
-        matches!(self, Action::Execute)
-    }
-}
-
 /// How much a session may do without asking, as chosen in the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionMode {
@@ -392,17 +413,57 @@ impl ModeCell {
 }
 
 /// Decides whether an action must be confirmed by the user.
-pub fn needs_approval(policy: ApprovalPolicy, action: Action, allowlisted: bool) -> bool {
+///
+/// `trusted` says that this command, site or file needs no question: an
+/// allowlisted command, an allowed domain, a file without secrets. A write or
+/// a deletion is never trusted.
+pub fn needs_approval(policy: ApprovalPolicy, action: Action, trusted: bool) -> bool {
     match policy {
         ApprovalPolicy::Never => false,
         ApprovalPolicy::Always => true,
         ApprovalPolicy::OnWriteOrExecute => {
-            if action.is_execute() && allowlisted {
-                return false;
-            }
-            action.is_mutating()
+            matches!(action, Action::Write | Action::Delete) || !trusted
         }
     }
+}
+
+/// Whether a file usually holds keys or passwords, judged by its name. Reading
+/// one sends it to the model's endpoint, so the user is asked first.
+pub fn is_secret_path(path: &Path) -> bool {
+    const FOLDERS: [&str; 5] = [".ssh", ".gnupg", ".aws", ".azure", ".kube"];
+    const NAMES: [&str; 23] = [
+        ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".htpasswd", ".git-credentials",
+        ".credentials.json", "credentials", "credentials.json", "credentials.toml",
+        "secrets.json", "secrets.toml", "secrets.yaml", "secrets.yml", "id_rsa", "id_dsa",
+        "id_ecdsa", "id_ed25519", ".envrc", ".my.cnf", ".dockercfg",
+        "application_default_credentials.json",
+    ];
+    const ENDINGS: [&str; 10] = [
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".tfstate", ".tfvars",
+        ".tfstate.backup",
+    ];
+    /// A `.env.example` lists the names without the values.
+    const TEMPLATES: [&str; 5] = [".example", ".sample", ".template", ".dist", ".defaults"];
+
+    let parts: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let Some(name) = parts.last() else { return false };
+    if TEMPLATES.iter().any(|ending| name.ends_with(ending)) {
+        return false;
+    }
+    parts.iter().any(|part| FOLDERS.contains(&part.as_str()))
+        // A remote's address can contain a token.
+        || parts.ends_with(&[".git".into(), "config".into()])
+        || parts.ends_with(&[".docker".into(), "config.json".into()])
+        || ["service-account", "service_account"].iter().any(|start| name.starts_with(start))
+            && name.ends_with(".json")
+        || NAMES.contains(&name.as_str())
+        || ENDINGS.iter().any(|ending| name.ends_with(ending))
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".env")
 }
 
 /// Shell metacharacters that make a command line impossible to reason about
@@ -465,6 +526,41 @@ mod tests {
         let (dir, ws) = ws();
         let got = ws.resolve("sub/a.txt").unwrap();
         assert_eq!(got, dir.path().canonicalize().unwrap().join("sub/a.txt"));
+    }
+
+    #[test]
+    fn files_that_hold_secrets_are_recognised() {
+        for path in [
+            ".env", ".env.production", "app/prod.env", "certs/server.KEY", ".aws/config",
+            "deploy/credentials.json", ".git/config", ".ssh/known_hosts", "id_ed25519",
+            ".docker/config.json", "service-account-prod.json", "x.tfstate.backup", ".my.cnf",
+        ] {
+            assert!(is_secret_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            ".env.example", "src/env.rs", "src/environment.ts", "keys.md", "git/config",
+            "docs/credentials.md", "tokenizer.json", "config.json", "service-account.md", "",
+        ] {
+            assert!(!is_secret_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_extra_readable_folder_can_only_be_read() {
+        let (dir, ws) = ws();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("1.txt"), "out").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", other.path().join("link")).unwrap();
+        let ws = ws.with_readable(Some(other.path().to_path_buf()));
+        let path = |name: &str| other.path().join(name).display().to_string();
+
+        assert!(ws.resolve_to_read(&path("1.txt")).is_ok());
+        assert!(ws.resolve(&path("1.txt")).is_err());
+        assert!(ws.resolve_to_read(&path("link")).is_err());
+        assert!(ws.resolve_to_read(&path("../x")).is_err());
+        let gone = ws.resolve_to_read(&path("2.txt")).unwrap_err().to_string();
+        assert!(gone.contains("no longer kept"), "{gone}");
+        assert!(ws.resolve_to_read(&dir.path().join("sub/a.txt").display().to_string()).is_ok());
     }
 
     #[test]
@@ -549,9 +645,14 @@ mod tests {
         assert!(needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Write, false));
         assert!(needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Execute, false));
         assert!(!needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Execute, true));
-        assert!(!needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Read, false));
-        assert!(!needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Search, false));
-        assert!(!needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Fetch, false));
+        for action in [Action::Read, Action::Search, Action::Fetch] {
+            assert!(!needs_approval(ApprovalPolicy::OnWriteOrExecute, action, true));
+            assert!(needs_approval(ApprovalPolicy::OnWriteOrExecute, action, false));
+            assert!(!needs_approval(ApprovalPolicy::Never, action, false));
+        }
+        // Nothing vouches for a write or a deletion.
+        assert!(needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Write, true));
+        assert!(needs_approval(ApprovalPolicy::OnWriteOrExecute, Action::Delete, true));
         assert!(needs_approval(ApprovalPolicy::Always, Action::Fetch, false));
         assert!(needs_approval(ApprovalPolicy::Always, Action::Search, false));
         assert!(needs_approval(ApprovalPolicy::Always, Action::Read, false));

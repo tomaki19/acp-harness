@@ -6,7 +6,7 @@ resource: src/config.rs
 tags: [config, module, defaults]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Loading
@@ -92,8 +92,8 @@ line says so. `extra_headers` of `[llm]` still go to every backend.
 | `keep_reasoning_messages` | 1 | Assistant messages whose reasoning trace stays in history; older traces are dropped, since every request re-sends them |
 | `context_budget` | 131072 | Total window, in tokens |
 | `compact_threshold` | 0.65 | Compact at 65% — headroom before the endpoint refuses |
-| `keep_recent_messages` | 10 | Verbatim tail preserved by compaction |
-| `max_tool_output_bytes` | 32768 | Per-result clamp; tail gets two-thirds |
+| `keep_recent_messages` | 10 | Most messages compaction keeps; fewer if they are large |
+| `max_tool_output_bytes` | 32768 | Per-result clamp, less for a window under 65536 tokens |
 | `command_timeout_secs` | 120 | Wall-clock cap for one command |
 | `subagent_depth` | 2 | `task` nesting; 0 disables delegation |
 
@@ -101,9 +101,10 @@ line says so. `extra_headers` of `[llm]` still go to every backend.
 
 | Key | Default | Why |
 |---|---|---|
-| `approval` | `on_write_or_execute` | Ask before anything that mutates or executes |
+| `approval` | `on_write_or_execute` | Ask before anything that mutates or executes, before fetching from a site, and before reading a file that usually holds secrets |
 | `allowlist` | **empty** | A command line goes to `sh`; prefix matching is not safety |
 | `allow_network` | `false` | The sandbox unshares every namespace, including net |
+| `home_dirs` | empty | More places under `$HOME` that commands may read; toolchain folders are visible anyway. A path outside `$HOME`, or `$HOME` itself, is ignored |
 | `timeout_secs` | unset | Falls back to `limits.command_timeout_secs` |
 | `approval_timeout_secs` | 600 | A client that never answers refuses rather than hangs |
 
@@ -112,7 +113,7 @@ line says so. `extra_headers` of `[llm]` still go to every backend.
 | Key | Default |
 |---|---|
 | `enabled` | `true` |
-| `allowed_domains` | empty = any public host |
+| `allowed_domains` | empty = any public host, each after a question; listed hosts do not ask |
 | `max_bytes` | 2 MiB |
 | `timeout_secs` | 30 |
 | `allow_private_networks` | `false` — this is the SSRF guard |
@@ -142,9 +143,18 @@ ACP on stdin/stdout.
 |---|---|
 | `enabled` | `true` |
 | `max_branches` | 4 |
-| `concurrency` | 4 |
+| `concurrency` | 4, also for `task` calls of one batch |
 | `branch_timeout_secs` | 240 |
 | `branch_excerpt_chars` | 1200 |
+
+# `improve`
+
+| Key | Default | Why |
+|---|---|---|
+| `enabled` | `true` | Its description costs about 290 tokens per request; the endpoint usually caches it |
+| `max_attempts` | 8 | Each is a full subagent run |
+| `attempt_timeout_secs` | 900 | For one attempt, and for one run of the score command |
+| `max_copy_bytes` | 2 GiB | The workspace is copied twice, without `.git` |
 
 # `workspace`
 

@@ -6,7 +6,7 @@ resource: src/policy.rs
 tags: [policy, safety, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Purpose
@@ -25,6 +25,8 @@ Every filesystem tool routes through here. There is no second way in.
 | `new(cwd, extra_roots)` | Canonicalises every root; a missing or non-directory root is a startup error |
 | `primary()` | The root used for relative paths and for display |
 | `resolve(requested)` | Canonical path inside a root, or an error |
+| `resolve_to_read(requested)` | As `resolve`, and also inside the one extra folder given by `with_readable` |
+| `is_secret(path)` | `is_secret_path` for the part inside a root |
 | `resolve_for_unlink(requested)` | The *name* to unlink, with the parent validated |
 | `snapshot(path)` | An `Identity` via `symlink_metadata`, or `None` if absent |
 | `verify_unchanged(path, expected)` | Re-checks the snapshot after the approval wait |
@@ -78,22 +80,23 @@ not yet `O_NOFOLLOW`. Closing it needs directory-handle access — `openat2` wit
 # Approval policy
 
 ```rust
-pub fn needs_approval(policy: ApprovalPolicy, action: Action, allowlisted: bool) -> bool
+pub fn needs_approval(policy: ApprovalPolicy, action: Action, trusted: bool) -> bool
 ```
 
 | `console.approval` | Asks for |
 |---|---|
 | `never` | nothing — tests only |
-| `on_write_or_execute` (default) | `Write`, `Delete`, `Execute`; `Execute` is skipped when allowlisted |
+| `on_write_or_execute` (default) | `Write` and `Delete` always, everything else unless `trusted` |
 | `always` | everything, including `Read`, `Search`, `Fetch` |
 
-`Action` is `Read | Write | Delete | Execute | Search | Fetch`;
-`is_mutating()` is `Write | Delete | Execute`.
+`Action` is `Read | Write | Delete | Execute | Search | Fetch`. The caller says what is
+trusted: an allowlisted command, a host in `browser.allowed_domains`, and reading a file
+that `is_secret_path` does not recognise.
 
-Note the default does **not** gate reads and fetches. That is a deliberate
-usability choice, and the reason the browser's SSRF guard and the workspace roots
-matter: an injected instruction can read within the workspace and fetch outward
-without a prompt unless the policy is `always`.
+`is_secret_path` judges by name only: `.env` and its variants but not `.env.example`,
+key and certificate files, `credentials.json` and the like, `.git/config`, `.docker/config.json`, and anything
+in `.ssh`, `.aws`, `.gnupg`, `.azure` or `.kube`. A secret in a file with an ordinary
+name is not noticed, which is why fetches ask as well.
 
 # Session modes
 

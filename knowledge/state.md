@@ -5,7 +5,7 @@ description: Branch, commit, test status, and what remains open, as of the last 
 tags: [status, handover]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-31T09:26:23Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Where the work stands
@@ -13,15 +13,17 @@ generated:
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Latest feature | MCP servers from the client, session modes, slash commands |
-| Before that | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
+| Version | 0.2.0 |
+| Latest feature | Consent for fetches and secrets, a hidden home directory, saved tool output, parallel subagents, and scored search (`improve`) |
+| Before that | MCP servers from the client, session modes, slash commands (`af0ecc1`) |
+| Then | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
 | Earlier | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 172 unit and main + 47 integration, 0 failing |
-| Clippy | two known warnings (8-arg `execute_call`, complex `Pin` type) |
+| Tests | 188 unit and main + 53 integration, 0 failing |
+| Clippy | one known warning (complex `Pin` type) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 
-The eight agent shapes were implemented in `a6a4e1a`; see
-[eight shapes coverage](/shapes.md). The gap-closing pass is `70f8e89`. The
+Features named after the eight agent shapes came with `a6a4e1a`. How far they match the
+talk is judged in [eight shapes coverage](/shapes.md). The gap-closing pass is `70f8e89`. The
 review findings — 18 of them — were all addressed in `e823033` and `ea751cc`.
 Model detection across backends, advertised to clients as a session config
 option, is `ad8964b`; see [agent module](/modules/agent.md#model-selection) and
@@ -99,11 +101,11 @@ duplicate branch answers. The honest limits that remain:
   `verify_unchanged` and the syscall is still possible. Closing it needs
   directory-handle access (`openat2` with `RESOLVE_BENEATH`, or `cap-std`).
   See [open questions](/operations/open-questions.md).
-- **The default approval policy does not gate reads and fetches.** Deliberate,
-  and the reason the SSRF guard and workspace roots carry weight.
+- **Secrets are recognised by file name**, and a score can still be gamed; see
+  [open questions](/operations/open-questions.md).
 - **Token estimation is character-based.** It now counts the system prompt and
   tool schemas and no longer double-counts notes, but it is still an estimate.
-- **Integration coverage is 47 scenarios**, not exhaustive: no two concurrent
+- **Integration coverage is 53 scenarios**, not exhaustive: no two concurrent
   sessions yet, and no image or audio prompt path. Extending
   `tests/acp_integration.rs` is cheap now that the mock endpoint exists.
 

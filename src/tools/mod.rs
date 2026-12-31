@@ -8,19 +8,22 @@ pub mod browser;
 pub mod fs;
 pub mod shell;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::session::save_output;
 use crate::agent::skills::SkillCatalog;
 use crate::config::{ApprovalPolicy, Config};
 use crate::llm::ToolDefinition;
 use crate::mcp::McpTools;
 use crate::policy::{
-    Action, ModeCell, SessionMode, Workspace, command_allowlisted, needs_approval,
+    Action, ModeCell, SessionMode, Workspace, command_allowlisted, is_secret_path, needs_approval,
 };
 
 /// Result of a tool call, as fed back to the model.
@@ -50,7 +53,9 @@ impl ToolOutcome {
     /// Which end to favour depends on what the content is *for*. A command's
     /// failure is at the end of its output; a document's subject matter is at
     /// the start and its footer is not worth the budget. See [`Tail`].
-    pub fn clamp(self, max_bytes: usize, strategy: Tail) -> Self {
+    ///
+    /// `full` is where the whole output was saved, if it was.
+    pub fn clamp(self, max_bytes: usize, strategy: Tail, full: Option<&Path>) -> Self {
         if self.output.len() <= max_bytes {
             return self;
         }
@@ -68,7 +73,14 @@ impl ToolOutcome {
 
         let mut output = String::with_capacity(max_bytes + 64);
         output.push_str(&self.output[..head_end]);
-        output.push_str(&format!("\n… [{omitted} bytes omitted] …\n"));
+        match full {
+            Some(path) => output.push_str(&format!(
+                "\n… [{omitted} bytes omitted. The whole output is in {}: page through it with \
+                 read_file, or use search_files on that path] …\n",
+                path.display()
+            )),
+            None => output.push_str(&format!("\n… [{omitted} bytes omitted] …\n")),
+        }
         output.push_str(&self.output[tail_start..]);
         if strategy == Tail::Light {
             output.push_str(
@@ -103,7 +115,7 @@ pub struct ApprovalRequest {
     pub detail: Value,
     /// What an approval "for this session" is limited to beyond the title, such
     /// as the directory a command runs in. The user is asked again when it
-    /// differs.
+    /// differs. For a fetch this is the site, and the title does not count.
     pub scope: String,
     /// What a write would do to a file, so the user approves the content and
     /// not just a name. A subagent's calls are shown nowhere else.
@@ -159,6 +171,10 @@ pub struct ToolRegistry {
     mode: ModeCell,
     /// Nesting level of the agent using this registry. 0 is the top level.
     depth: usize,
+    /// Where output that is too long to show is saved.
+    outputs: Option<PathBuf>,
+    /// Context window of the model that reads the results.
+    window: AtomicUsize,
     /// Session this registry belongs to, so the agent loop can persist state
     /// under the id the client uses.
     session_id: String,
@@ -188,8 +204,13 @@ impl ToolRegistry {
             .no_proxy()
             .build()?;
         let skills = Arc::new(SkillCatalog::discover(&workspace, &config.skills));
+        let session_id = session_id.into();
+        let outputs = config.session_store().and_then(|store| store.outputs(&session_id));
+        let window = AtomicUsize::new(config.limits.context_budget);
         Ok(Self {
-            workspace,
+            workspace: workspace.with_readable(outputs.clone()),
+            outputs,
+            window,
             config,
             approver,
             http,
@@ -197,7 +218,7 @@ impl ToolRegistry {
             mcp: Arc::default(),
             mode: ModeCell::default(),
             depth,
-            session_id: session_id.into(),
+            session_id,
         })
     }
 
@@ -208,8 +229,41 @@ impl ToolRegistry {
         self
     }
 
+    /// Adapts the size of results to the model's context window, in tokens.
+    pub fn set_window(&self, tokens: usize) {
+        self.window.store(tokens, Ordering::Relaxed);
+    }
+
+    /// Most bytes of one result. A small window gets less than configured: at
+    /// about four bytes a token, no result takes more than an eighth of it.
+    pub fn output_limit(&self) -> usize {
+        self.config.limits.max_tool_output_bytes.min(self.window.load(Ordering::Relaxed) / 2)
+    }
+
+    /// Shortens a result, and keeps the whole of it where the agent can read it.
+    pub async fn shorten(&self, outcome: ToolOutcome, strategy: Tail) -> ToolOutcome {
+        let limit = self.output_limit();
+        if outcome.output.len() <= limit {
+            return outcome;
+        }
+        let mut full = None;
+        if let Some(folder) = self.outputs.clone() {
+            let text = outcome.output.clone();
+            let saved = tokio::task::spawn_blocking(move || save_output(&folder, &text)).await;
+            match saved.map_err(std::io::Error::from).flatten() {
+                Ok(path) => full = Some(path),
+                Err(error) => tracing::warn!(%error, "could not save a long output"),
+            }
+        }
+        outcome.clamp(limit, strategy, full.as_deref())
+    }
+
     pub fn mode(&self) -> SessionMode {
         self.mode.get()
+    }
+
+    pub fn mode_cell(&self) -> ModeCell {
+        self.mode.clone()
     }
 
     /// Why the session's mode rules out a tool, if it does. A list of what is
@@ -247,6 +301,8 @@ impl ToolRegistry {
             mcp: self.mcp.clone(),
             mode: self.mode.clone(),
             depth: self.depth + 1,
+            outputs: self.outputs.clone(),
+            window: AtomicUsize::new(self.window.load(Ordering::Relaxed)),
             session_id: self.session_id.clone(),
         })
     }
@@ -450,6 +506,10 @@ impl ToolRegistry {
             ));
         }
 
+        if self.config.improve.enabled && self.depth == 0 {
+            tools.push(crate::agent::improve::definition(&self.config.improve));
+        }
+
         tools.extend(self.mcp.definitions());
         tools.retain(|tool| self.refused_by_mode(&tool.function.name).is_none());
         tools
@@ -469,27 +529,10 @@ impl ToolRegistry {
         if let Some(reason) = self.refused_by_mode(name) {
             return ToolOutcome::err(format!("{name} is {reason}."));
         }
-        let limit = self.config.limits.max_tool_output_bytes;
-        // Readers still pass through the gate: under `Always` every tool asks, and
-    // that is what stops an injected instruction from reading a workspace
-    // secret and sending it out in a fetch_url query string.
-        for (action, summary) in read_gate_targets(name, args) {
-            if let Some(reason) = self
-                .gate(
-                    ApprovalRequest {
-                        action,
-                        tool_call_id: tool_call_id.to_string(),
-                        title: summary,
-                        detail: args.clone(),
-                        scope: String::new(),
-                        change: None,
-                    },
-                    true,
-                )
-                .await
-            {
-                return ToolOutcome::rejected(reason);
-            }
+        if let Some((request, trusted)) = self.read_gate(name, args, tool_call_id)
+            && let Some(reason) = self.gate(request, trusted).await
+        {
+            return ToolOutcome::rejected(reason);
         }
 
         let outcome = match name {
@@ -497,14 +540,18 @@ impl ToolRegistry {
             "write_file" => self.write_file(args, tool_call_id).await,
             "edit_file" => self.edit_file(args, tool_call_id).await,
             "list_dir" => fs::list_dir(&self.workspace, args).await,
-            "search_files" => fs::search_files(&self.workspace, args, cancel).await,
+            "search_files" => {
+                let all = self.config.console.approval == ApprovalPolicy::Never;
+                fs::search_files(&self.workspace, args, all, cancel).await
+            }
             "remove_path" => self.remove_path(args, tool_call_id).await,
             "run_command" => self.run_command(args, tool_call_id, cancel).await,
             "fetch_url" => {
-                browser::fetch_url(&self.http, &self.config.browser, args, cancel).await
+                let gate = FetchGate { registry: self, tool_call_id };
+                browser::fetch_url(&self.http, &self.config.browser, args, &gate, cancel).await
             }
             "skill" => self.skills.load(args).await,
-            "update_notes" | "task" | "delegate" | "research" => {
+            "update_notes" | "task" | "delegate" | "research" | "improve" => {
                 ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
             }
             other if self.mcp.find(other).is_some() => {
@@ -512,18 +559,62 @@ impl ToolRegistry {
             }
             other => ToolOutcome::err(format!("unknown tool {other:?}")),
         };
-        let strategy = match name {
+        match name {
+            // Already in a file, with offset and limit to page through it.
+            "read_file" | "skill" => outcome.clamp(self.output_limit(), Tail::Light, None),
             // A build or test failure puts its reason in the final lines.
-            "run_command" => Tail::Heavy,
-            name if name.starts_with(crate::mcp::PREFIX) => Tail::Unpaged,
-            // Pages, file contents, and search hits are read from the top.
-            _ => Tail::Light,
+            "run_command" => self.shorten(outcome, Tail::Heavy).await,
+            // Pages, listings, and search hits are read from the top.
+            _ => self.shorten(outcome, Tail::Unpaged).await,
+        }
+    }
+
+    /// The question before a reader runs, and whether it can be skipped. A
+    /// fetch asks by itself, since it can be redirected.
+    fn read_gate(
+        &self,
+        name: &str,
+        args: &Value,
+        tool_call_id: &str,
+    ) -> Option<(ApprovalRequest, bool)> {
+        let text = |key: &str| args.get(key).and_then(Value::as_str);
+        let (action, mut title, path) = match name {
+            "read_file" => (Action::Read, format!("Read {}", text("path")?), text("path")),
+            "list_dir" => (Action::Read, format!("List {}", text("path").unwrap_or(".")), None),
+            "search_files" => {
+                let pattern = text("pattern").unwrap_or("");
+                (Action::Search, format!("Search for {pattern:?}"), text("path"))
+            }
+            "skill" => {
+                let file = text("file").unwrap_or("SKILL.md");
+                (Action::Read, format!("Read {file} of skill {}", text("name").unwrap_or("")), None)
+            }
+            _ => return None,
         };
-        outcome.clamp(limit, strategy)
+        // What a link leads to counts, and so does its name.
+        let secret = path.is_some_and(|path| {
+            is_secret_path(Path::new(path))
+                || self.workspace.resolve(path).is_ok_and(|real| self.workspace.is_secret(&real))
+        });
+        if secret {
+            if name == "search_files" {
+                title = format!("{title} in {}", path.unwrap_or("."));
+            }
+            title.push_str(" (may hold secrets)");
+        }
+        let request = ApprovalRequest {
+            action,
+            tool_call_id: tool_call_id.to_string(),
+            title,
+            detail: args.clone(),
+            scope: String::new(),
+            change: None,
+        };
+        Some((request, !secret))
     }
 
     /// Applies the approval policy. Returns the rejection reason when denied.
-    async fn gate(&self, request: ApprovalRequest, allowlisted: bool) -> Option<String> {
+    pub(crate) async fn gate(&self, request: ApprovalRequest, allowlisted: bool) -> Option<String> {
         let policy: ApprovalPolicy = self.config.console.approval;
         if !needs_approval(policy, request.action, allowlisted) {
             return None;
@@ -832,16 +923,52 @@ impl ToolRegistry {
             return ToolOutcome::rejected(reason);
         }
 
-        shell::run_command(
+        let run = shell::Run {
             command,
-            &cwd,
-            self.workspace.roots(),
+            cwd: &cwd,
+            roots: self.workspace.roots(),
+            readable: self.outputs.as_deref(),
+            home_dirs: &self.config.console.home_dirs,
             timeout_secs,
-            self.config.console.allow_network,
-            self.config.limits.max_tool_output_bytes,
-            cancel,
-        )
-        .await
+            allow_network: self.config.console.allow_network,
+            // More than is shown when the rest can be saved.
+            capture_limit: match self.outputs {
+                Some(_) => SAVED_OUTPUT_BYTES.max(self.config.limits.max_tool_output_bytes),
+                None => self.config.limits.max_tool_output_bytes,
+            },
+        };
+        shell::run_command(run, cancel).await
+    }
+}
+
+/// Kept of the start and of the end of a command's output when it is saved.
+const SAVED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Asks for the user's consent per site.
+struct FetchGate<'a> {
+    registry: &'a ToolRegistry,
+    tool_call_id: &'a str,
+}
+
+#[async_trait]
+impl browser::SiteGate for FetchGate<'_> {
+    async fn refuses(&self, url: &reqwest::Url, site: &str) -> Option<ToolOutcome> {
+        let config = &self.registry.config;
+        // Who asks for everything is asked for each page.
+        let whole_site = config.console.approval != ApprovalPolicy::Always;
+        let request = ApprovalRequest {
+            action: Action::Fetch,
+            tool_call_id: self.tool_call_id.to_string(),
+            title: format!("Fetch {url}"),
+            detail: json!({ "url": url.as_str() }),
+            scope: if whole_site { site.to_string() } else { url.to_string() },
+            change: None,
+        };
+        let allowed = browser::domain_allowed(
+            url.host_str().unwrap_or_default(),
+            &config.browser.allowed_domains,
+        );
+        self.registry.gate(request, allowed).await.map(ToolOutcome::rejected)
     }
 }
 
@@ -872,39 +999,6 @@ pub(crate) fn ceil_boundary(text: &str, start: usize) -> usize {
         index += 1;
     }
     index
-}
-
-/// Which read-only tools need a gate entry, and how to describe them.
-///
-/// These never require approval under `OnWriteOrExecute`; they are listed so
-/// that `Always` really does mean always.
-fn read_gate_targets(name: &str, args: &Value) -> Vec<(Action, String)> {
-    match name {
-        "read_file" => args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(|path| vec![(Action::Read, format!("Read {path}"))])
-            .unwrap_or_default(),
-        "list_dir" => {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            vec![(Action::Read, format!("List {path}"))]
-        }
-        "search_files" => {
-            let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
-            vec![(Action::Search, format!("Search for {pattern:?}"))]
-        }
-        "skill" => {
-            let skill = args.get("name").and_then(Value::as_str).unwrap_or("");
-            let file = args.get("file").and_then(Value::as_str).unwrap_or("SKILL.md");
-            vec![(Action::Read, format!("Read {file} of skill {skill}"))]
-        }
-        "fetch_url" => args
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|url| vec![(Action::Fetch, format!("Fetch {url}"))])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -988,6 +1082,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_that_is_cut_can_be_read_in_full() {
+        let dir = scratch("outputs");
+        let store = scratch("outputs-store");
+        let mut config = Config::default();
+        config.session.store_dir = Some(store.clone());
+        config.limits.max_tool_output_bytes = 4000;
+        let registry = |id: &str| {
+            let workspace = Workspace::new(&dir, &[]).unwrap();
+            let approver = Arc::new(AutoApprover(true));
+            ToolRegistry::new(workspace, Arc::new(config.clone()), approver, 0, id).unwrap()
+        };
+        let cancel = CancellationToken::new();
+        let run = async |registry: &ToolRegistry, name: &str, args: Value| {
+            registry.execute(name, &args, "c", &cancel).await.output
+        };
+        let mine = registry("mine");
+        let command = "seq 1 3000; echo NEEDLE; seq 1 3000";
+        let shown = run(&mine, "run_command", json!({ "command": command })).await;
+        let file = store.join("outputs/mine/1.txt");
+        assert!(shown.len() < 4500 && !shown.contains("NEEDLE"));
+        assert!(shown.contains(&file.display().to_string()), "{shown}");
+
+        let args = json!({ "pattern": "NEEDLE", "path": file });
+        assert!(run(&mine, "search_files", args.clone()).await.contains(":3003:NEEDLE"));
+        let page = run(&mine, "read_file", json!({ "path": file, "offset": 3002, "limit": 1 })).await;
+        assert!(page.contains("NEEDLE"), "{page}");
+        let grep = json!({ "command": format!("grep NEEDLE {}", file.display()) });
+        assert!(run(&mine, "run_command", grep.clone()).await.contains("NEEDLE"));
+
+        // Read only, and only by the session it belongs to.
+        let args_write = json!({ "path": file, "content": "" });
+        assert!(run(&mine, "write_file", args_write).await.contains("outside"));
+        let other = registry("other");
+        assert!(run(&other, "search_files", args).await.contains("outside"));
+        assert!(!run(&other, "run_command", grep).await.contains("NEEDLE\n"));
+    }
+
+    #[test]
+    fn a_small_window_gets_smaller_results() {
+        let (registry, config) = registry_for(&scratch("window"), Arc::new(AutoApprover(true)));
+        assert_eq!(registry.output_limit(), config.limits.max_tool_output_bytes);
+        registry.set_window(32_768);
+        assert_eq!(registry.output_limit(), 16_384);
+        assert_eq!(registry.for_subagent().unwrap().output_limit(), 16_384);
+    }
+
+    #[tokio::test]
     async fn edit_applies_when_nothing_changed() {
         let dir = scratch("edit-ok");
         let target = dir.join("notes.md");
@@ -1008,7 +1149,7 @@ mod tests {
     #[test]
     fn clamp_keeps_head_and_tail() {
         let body = format!("HEAD{}TAIL", "x".repeat(4000));
-        let out = ToolOutcome::ok(body).clamp(200, Tail::Heavy);
+        let out = ToolOutcome::ok(body).clamp(200, Tail::Heavy, None);
         assert!(out.output.starts_with("HEAD"), "{}", &out.output[..40]);
         assert!(out.output.ends_with("TAIL"), "{}", &out.output[out.output.len() - 40..]);
         assert!(out.output.contains("bytes omitted"));
@@ -1019,13 +1160,13 @@ mod tests {
     fn clamp_preserves_the_error_at_the_end_of_a_build_log() {
         // The failure is the last line, which head-only truncation would drop.
         let body = format!("{}error: cannot find crate `foo`", "compiling…\n".repeat(2000));
-        let out = ToolOutcome::ok(body).clamp(500, Tail::Heavy);
+        let out = ToolOutcome::ok(body).clamp(500, Tail::Heavy, None);
         assert!(out.output.contains("cannot find crate `foo`"), "{}", out.output);
     }
 
     #[test]
     fn clamp_respects_utf8_boundaries() {
-        let out = ToolOutcome::ok("äöü".repeat(200)).clamp(10, Tail::Heavy);
+        let out = ToolOutcome::ok("äöü".repeat(200)).clamp(10, Tail::Heavy, None);
         assert!(out.output.contains("bytes omitted"));
         // Slicing at a non-boundary would have panicked already; assert validity.
         assert!(std::str::from_utf8(out.output.as_bytes()).is_ok());
@@ -1039,8 +1180,8 @@ mod tests {
             format!("{head_marker}{}{tail_marker}", "x".repeat(4000))
         };
 
-        let document = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Light);
-        let command = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Heavy);
+        let document = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Light, None);
+        let command = ToolOutcome::ok(body("INTRO", "OUTRO")).clamp(400, Tail::Heavy, None);
 
         // Count the run of `x` kept before the omission marker: that is the head
         // budget in effect.
@@ -1061,7 +1202,7 @@ mod tests {
 
     #[test]
     fn clamp_leaves_short_output_alone() {
-        let out = ToolOutcome::ok("short").clamp(1024, Tail::Light);
+        let out = ToolOutcome::ok("short").clamp(1024, Tail::Light, None);
         assert_eq!(out.output, "short");
     }
 }

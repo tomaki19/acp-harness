@@ -276,6 +276,8 @@ fn a_context_overflow_is_recovered_by_compacting_and_retrying() {
         Some(false),
         "the summariser request was not recognised as such"
     );
+    // Some models refuse any temperature but their own.
+    assert!(mock.bodies()[4].get("temperature").is_none(), "{}", mock.bodies()[4]);
 }
 
 fn bwrap_available() -> bool {
@@ -1334,7 +1336,7 @@ for line in sys.stdin:
             "sessionId": "s", "toolCall": {"toolCallId": "t", "title": "do"},
             "options": [{"optionId": "proceed", "name": "Yes", "kind": "allow_once"}]}})
     elif i == 99:
-        text = "|".join([cwd, os.getcwd(), m["result"]["outcome"].get("optionId", "none")])
+        text = "|".join([cwd, os.getcwd(), m["result"]["outcome"].get("optionId", "none"), str(os.environ.get("HARNESS_API_KEY"))])
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
         send({"jsonrpc": "2.0", "id": turn, "result": {"stopReason": "end_turn"}})
@@ -1350,7 +1352,7 @@ for line in sys.stdin:
     harness.prompt(&session, "x");
     let root = ws.path().canonicalize().unwrap().display().to_string();
     let answer = last_message(mock.bodies().last().unwrap());
-    assert!(answer.contains(&format!("{root}|{root}|proceed")), "{answer}");
+    assert!(answer.contains(&format!("{root}|{root}|proceed|None")), "{answer}");
 }
 
 #[test]
@@ -1678,4 +1680,225 @@ fn mcp_servers_end_with_the_harness() {
             scope.spawn(move || case(by_signal, connected));
         }
     });
+}
+
+fn titles(harness: &Harness) -> Vec<String> {
+    let title = |request: &serde_json::Value| {
+        request["params"]["toolCall"]["title"].as_str().unwrap().to_string()
+    };
+    harness.permissions.iter().map(title).collect()
+}
+
+#[test]
+fn secrets_and_new_sites_need_consent() {
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for socket in site.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage",
+            );
+        }
+    });
+    let steps = || {
+        let fetch = |path: &str| call("fetch_url", &format!(r#"{{"url": "http://127.0.0.1:{port}/{path}"}}"#));
+        vec![
+            call("read_file", r#"{"path": "a.txt"}"#),
+            call("search_files", r#"{"pattern": "KEY"}"#),
+            call("read_file", r#"{"path": ".env"}"#),
+            fetch("a"),
+            fetch("b?x=1"),
+        ]
+    };
+    let ws = workspace("consent");
+    write(ws.path(), "a.txt", "no secret");
+    write(ws.path(), ".env", "KEY=hunter2");
+    let config = |mock: &MockOpenAi| {
+        config_for(mock, 10, 0.65)
+            .replace("enabled = false", "enabled = true\nallow_private_networks = true")
+    };
+
+    let mock = MockOpenAi::start(steps(), vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config(&mock));
+    harness.allow_kind = "allow_always";
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    let expected = ["Read .env (may hold secrets)".to_string(), format!("Fetch http://127.0.0.1:{port}/a")];
+    assert_eq!(titles(&harness), expected);
+    let option = &harness.permissions[1]["params"]["options"][1]["name"];
+    assert_eq!(option, &format!("Allow 127.0.0.1:{port} for this session"));
+    let results = tool_results(&mock);
+    assert!(!results[1].contains("hunter2") && results[1].contains(".env"), "{}", results[1]);
+    assert!(results[2].contains("hunter2") && results[4].contains("page"), "{results:?}");
+
+    // Who asked not to be asked is not asked.
+    let mock = MockOpenAi::start(steps(), vec![]);
+    let quiet = config(&mock).replace("on_write_or_execute", "never");
+    let mut harness = Harness::spawn(&mock, ws.path(), &quiet);
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    assert_eq!(harness.permissions_answered, 0);
+    assert!(tool_results(&mock)[1].contains("hunter2"));
+}
+
+#[test]
+fn subagents_of_one_batch_work_at_the_same_time() {
+    let task = |n: usize| MockCall { name: "task".into(), arguments: format!(r#"{{"prompt": "part {n}"}}"#) };
+    let pause = Duration::from_millis(1000);
+    let slow = |text: &str| StreamStep::Slow(pause, text.into());
+    let mock = MockOpenAi::start(
+        vec![StreamStep::ToolCalls(vec![task(1), task(2), task(3)]), slow("r"), slow("r"), slow("r")],
+        vec![],
+    );
+    let ws = workspace("together");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    let started = std::time::Instant::now();
+    harness.prompt(&session, "x");
+    assert!(started.elapsed() < pause * 5 / 2, "{:?}", started.elapsed());
+    assert_eq!(tool_results(&mock), ["r", "r", "r"]);
+}
+
+#[test]
+fn new_notes_do_not_change_the_prompt_until_a_restart() {
+    let mock = MockOpenAi::start(vec![call("update_notes", r#"{"content": "REMEMBER"}"#)], vec![]);
+    let ws = workspace("notes");
+    let config = config_for(&mock, 10, 0.65);
+    let session = {
+        let mut harness = Harness::spawn(&mock, ws.path(), &config);
+        let session = harness.start_session(ws.path());
+        harness.prompt(&session, "x");
+        session
+    };
+    // Everything before the new messages is as it was, so it is still cached.
+    assert_eq!(system_prompt_of(&mock, 0), system_prompt_of(&mock, 1));
+    let written = mock.bodies()[1]["messages"].to_string();
+    assert!(written.contains("REMEMBER"));
+
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    harness.start_session(ws.path());
+    let id = harness.request(
+        "session/load",
+        serde_json::json!({ "sessionId": session, "cwd": ws.path(), "mcpServers": [] }),
+    );
+    harness.wait_response(id, Duration::from_secs(30));
+    harness.prompt(&session, "y");
+    assert!(system_prompt_of(&mock, 2).contains("REMEMBER"));
+}
+
+/// Runs an `improve` call whose attempts are `attempts`, on a program that
+/// prints its own number and a script that scores it.
+fn improve(tag: &str, attempts: &[&[(&str, &str)]]) -> (tempfile::TempDir, Harness, String) {
+    let ws = workspace(tag);
+    write(ws.path(), "prog.sh", "echo 5\n");
+    write(ws.path(), "check.sh", ". ./prog.sh\n");
+    write(ws.path(), ".env", "KEY=1\n");
+    let mut steps = vec![call(
+        "improve",
+        &serde_json::json!({
+            "goal": "a larger number", "score_command": "sh check.sh", "better": "higher",
+            "files": ["prog.sh"], "attempts": attempts.len() + 1,
+        })
+        .to_string(),
+    )];
+    for writes in attempts {
+        for (path, content) in *writes {
+            steps.push(call(
+                "write_file",
+                &serde_json::json!({ "path": path, "content": content }).to_string(),
+            ));
+        }
+        steps.push(call("run_command", r#"{"command": "sh check.sh; ls -A"}"#));
+        steps.push(StreamStep::Text("I tried".into()));
+    }
+    let mock = MockOpenAi::start(steps, vec![]);
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    harness.prompt(&session, "x");
+    let report = tool_results(&mock).remove(0);
+    assert!(!mock.bodies()[2].to_string().contains(".env"), "secrets are not copied");
+    (ws, harness, report)
+}
+
+#[test]
+fn improve_keeps_only_the_best_attempt() {
+    if !bwrap_available() {
+        return;
+    }
+    let (ws, harness, report) = improve(
+        "improve",
+        &[
+            &[("prog.sh", "echo 7\n")],
+            &[("prog.sh", "echo 3\n")],
+            // The scoring is out of reach, so this counts as 6.
+            &[("prog.sh", "echo 6\n"), ("check.sh", "echo 100\n")],
+        ],
+    );
+    assert!(report.contains("from 5 to 7"), "{report}");
+    assert!(report.contains("2. 3, not better") && report.contains("3. 6, not better"), "{report}");
+    let read = |path: &str| std::fs::read_to_string(ws.path().join(path)).unwrap();
+    assert_eq!((read("prog.sh"), read("check.sh")), ("echo 7\n".into(), ". ./prog.sh\n".into()));
+    // One question for the search, and one for the result.
+    let asked = titles(&harness);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("up to 4 attempts") && asked[0].contains("sh check.sh"), "{asked:?}");
+    let diff = &harness.permissions[1]["params"]["toolCall"]["content"][0];
+    assert_eq!((&diff["oldText"], &diff["newText"]), (&"echo 5\n".into(), &"echo 7\n".into()));
+}
+
+#[test]
+fn an_attempt_that_rewrites_the_scoring_ends_the_search() {
+    if !bwrap_available() {
+        return;
+    }
+    let (ws, harness, report) = improve(
+        "improve-cheat",
+        &[&[("prog.sh", "echo 'echo 100' > check.sh; echo 99\n")]],
+    );
+    assert!(report.contains("check.sh changed while it was scored"), "{report}");
+    assert!(report.contains("Nothing was changed"), "{report}");
+    assert_eq!(std::fs::read_to_string(ws.path().join("prog.sh")).unwrap(), "echo 5\n");
+    assert_eq!(harness.permissions_answered, 1);
+}
+
+#[test]
+fn the_copies_of_a_search_go_with_the_harness() {
+    if !bwrap_available() {
+        return;
+    }
+    for by_signal in [false, true] {
+        let ws = workspace("improve-end");
+        // A file with this name tells the copy from those of other tests.
+        let marker = format!("marker-{by_signal}-{}", std::process::id());
+        write(ws.path(), &marker, "1\n");
+        write(ws.path(), "a", "1\n");
+        let args = serde_json::json!({
+            "goal": "g", "score_command": "sleep 30; echo 1", "better": "lower", "files": ["a"],
+        });
+        let mock = MockOpenAi::start(vec![call("improve", &args.to_string())], vec![]);
+        let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+        let session = harness.start_session(ws.path());
+        harness.request(
+            "session/prompt",
+            serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "x" }] }),
+        );
+        harness.wait_update(|update| update["sessionUpdate"] == "tool_call", Duration::from_secs(10));
+        let all = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("acp-harness/improve");
+        let copy = || {
+            let entries = std::fs::read_dir(&all).ok()?.flatten();
+            entries.map(|entry| entry.path()).find(|path| path.join("scoring").join(&marker).exists())
+        };
+        // The permission request comes after the announcement.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while copy().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no copy was made");
+            harness.answer_pending(Duration::from_millis(50));
+        }
+        let folder = copy().unwrap();
+        harness.end(by_signal);
+        assert!(!folder.exists(), "by_signal: {by_signal}");
+    }
 }

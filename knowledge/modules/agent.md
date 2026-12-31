@@ -6,7 +6,7 @@ resource: src/agent/
 tags: [agent, loop, module]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Files
@@ -22,7 +22,8 @@ generated:
 | `agent/decide.rs` | Decisions by small models, and the check that measures them |
 | `agent/advise.rs` | The `consult` tool, the brief, `StuckDetector` |
 | `agent/prompt.rs` | The system prompt, assembled per turn |
-| `agent/session.rs` | `SessionStore` — on-disk transcripts |
+| `agent/session.rs` | `SessionStore` — on-disk transcripts, and saved tool output |
+| `agent/improve.rs` | The `improve` tool — scored search in scratch copies |
 
 # Entry point
 
@@ -162,10 +163,10 @@ unanswered tool calls and adds a note.
 ## Batching
 
 A batch is one iteration. The loop counts model calls, not tool calls, so the
-calls of one assistant message are dispatched in arrival order and answered
-before the next request, and all of them together cost one step of
-`max_iterations`. Execution is sequential — the batch is a budget unit, not a
-concurrency unit.
+calls of one assistant message are all answered before the next request and
+together cost one step of `max_iterations`. Neighbouring calls that only read, and
+`task` calls, run at the same time (`side_by_side`, `execute_together`); the rest runs
+one after the other. Results always keep the order of the calls.
 
 That is why `agent/prompt.rs` asks the model to batch independent steps instead
 of keeping each call alone: a turn that serialises its reads and its checks runs
@@ -186,10 +187,8 @@ kept small on purpose:
   trace, for endpoints that reject `reasoning_content` in the request.
   `[llm].echo_reasoning` still decides whether traces are stored at all.
 - **Results the agent produces itself.** [`ToolOutcome::clamp`] covers what the
-  registry runs (files, commands, fetches). `task`, `research`, `delegate`, and
-  `consult` bypass it, so the loop clamps their output to
-  `limits.max_tool_output_bytes` in `clamp_produced_here` — head and tail kept,
-  middle dropped. Without it a subagent's answer or a research digest entered
+  registry runs (files, commands, fetches). `task`, `research`, `delegate`,
+  `improve` and `consult` bypass it, so `add_result` shortens them the same way. Without it a subagent's answer or a research digest entered
   history at any size and was re-sent for the rest of the session.
 
 # Compaction
@@ -202,8 +201,10 @@ See the `context.rs` section below and
 - `fixed_overhead` is the system prompt plus every tool schema. Omitting it made
   the estimate wrong by thousands of tokens.
 - The split point never lands inside a tool exchange: `safe_split_index` walks
-  back past `role: "tool"` messages and past an assistant message that issued
-  calls.
+  back past `role: "tool"` messages, then forward by whole exchanges while the tail is
+  larger than half of the room below the threshold. With files of 30 KB per step and a
+  32k window this cut 24 summaries in 30 steps to 9.
+- The summariser sees the start and the end of long results.
 - Dropped messages are summarised by the model into a handover note; if
   summarisation fails, a mechanical digest is used instead, because losing the run
   is worse than a terse summary.
@@ -232,7 +233,7 @@ client, replaying the turn would duplicate it.
 
 # Tool dispatch
 
-`update_notes`, `delegate`, `research`, `task`, and `consult` are handled inside the agent
+`update_notes`, `delegate`, `research`, `task`, `improve`, and `consult` are handled inside the agent
 because they need conversation state or the registry. Everything else goes to
 `ToolRegistry::execute`.
 
@@ -241,8 +242,10 @@ arguments attached, not a turn failure — the model can correct itself.
 
 ## `update_notes` — externalised context
 
-Replaces `state.notes`, which is injected into the system prompt every turn. This
-is why compaction cannot lose it.
+Replaces `state.notes`. The system prompt shows `state.shown_notes`, which is brought up
+to date when messages are dropped and when a session is loaded. Until then the call
+itself is in the history. A change of the prompt would cost the cache of all that
+follows: measured with GLM 5.3, 896 instead of 5248 cached tokens.
 
 ## `task` — orchestrator and workers
 
@@ -273,16 +276,35 @@ identical after normalisation are folded into a pointer to the first branch, so
 two branches reaching one conclusion do not read as two findings. A branch that
 stopped early is labelled incomplete.
 
+## `improve` — scored search
+
+`improve::run` checks the task, asks once, and calls `search`. `programs` finds what the
+score command runs, through `cd`, wrappers such as `env`, `sh -c`, `python -m` and `make`; a
+changeable file among it is refused. That stops mistakes, not intent: see
+[open questions](/operations/open-questions.md). Two `Tree`s are copied
+into `$XDG_CACHE_HOME/acp-harness/improve/<uuid>`: `trial` for the attempts, `scoring`
+for the score command. The best files are held in memory (`Files`) and put back into
+`trial` before each attempt. Each attempt is a `run_branch` with a registry on `trial`,
+at depth 1, without MCP servers and peers, and with a `ScratchApprover`.
+
+After each score, `Tree::fixed` compares what must not change, by inode and time of last
+status change; files the first run of the command wrote itself, and build folders, do
+not count. New files are removed. The score is the last number of the last line, and the
+median of `runs`. `Found::apply` writes the result through the registry.
+
+The copies are removed when the search ends, by `remove_copies` when the harness ends,
+and after a day if it was killed. See [invariants](/invariants.md#scored-search).
+
 # context.rs
 
 | Item | Notes |
 |---|---|
-| `ConversationState { messages, summary, notes, turns, .. }` | `summary` and `notes` live outside `messages` |
+| `ConversationState { messages, summary, notes, shown_notes, turns, .. }` | `summary` and `notes` live outside `messages` |
 | `estimated_tokens(fixed_overhead)` | character-based estimate plus the fixed overhead |
 | `maybe_compact(state, limits, llm, model, fixed_overhead, summariser, cancel)` | returns `NotNeeded`, `Cancelled`, or `Compacted { dropped, summary_len }` |
 | `SummariserSettings { max_tokens_field, max_tokens, temperature }` | the endpoint's request shape, so the summariser does not hardcode `max_tokens` |
 | `is_context_overflow(&anyhow::Error) -> bool` | broad needle match on the error text, never for status 429 |
-| `safe_split_index(messages, keep)` | never splits a tool exchange |
+| `safe_split_index(messages, keep, max_tokens)` | never splits a tool exchange |
 
 # session.rs
 

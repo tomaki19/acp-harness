@@ -2,6 +2,14 @@
 
 ## 2026-12-31
 
+* **Update**: Version 0.2.0, after a review for safety, efficiency and the agent shapes.
+  Consent and the sandbox's home directory in [policy](/modules/policy.md),
+  [tools](/modules/tools.md) and [invariants](/invariants.md); compaction, prompt cache,
+  parallel calls and the new scored search in [agent](/modules/agent.md);
+  settings in [config](/modules/config.md). A second review found six smaller gaps,
+  fixed with tests.
+* **Update**: Rewrote [eight shapes](/shapes.md): it called every shape done, although two
+  meant something else in the talk.
 * **Update**: Replaced the local-driver profile with `config-hybrid.toml` in
   [state](/state.md), and recorded the measurements behind it in
   [live endpoint](/operations/live-endpoint.md#local-or-remote).

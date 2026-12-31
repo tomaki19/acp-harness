@@ -5,7 +5,7 @@ description: Unresolved decisions and weak spots that a future contributor shoul
 tags: [open-questions, roadmap]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # Security
@@ -22,10 +22,13 @@ plus unprivileged user namespaces stops accidental damage and casual escape. It 
 not resistance against a kernel exploit. If the threat model needs that, the
 console belongs in a VM.
 
-**The default approval policy does not gate reads and fetches.** An injected
-instruction can read anything inside the workspace and fetch outward without a
-prompt. `approval = "always"` closes it at a real usability cost. Worth revisiting
-whether fetches should be gated by default while reads stay free.
+**Secrets are recognised by file name.** A key in an ordinary source file is read and
+sent to the model's endpoint without a question. Only the fetch prompt then stands
+between it and another site.
+
+**A score can still be gamed.** `improve` keeps the scoring out of reach, but the code
+under test runs inside the score command. It can recognise the test, or print a last
+line of its own. Files that the first run writes itself are not protected either.
 
 **`AGENTS.md` loads without approval, even under `always`.** It is treated as part
 of opening the project, but its text comes from the repository. A trust prompt
@@ -38,8 +41,7 @@ tool schemas, does not double-count notes or the summary, and treats the endpoin
 as the authority, but a real tokeniser per model would be a genuine improvement.
 
 **Notes are a single blob.** `update_notes` replaces the whole note. A long run
-would benefit from structured sections and retrieval-by-relevance instead of
-re-injecting everything each turn.
+would benefit from structured sections and retrieval-by-relevance.
 
 **Compaction keeps no provenance.** After compaction the model knows the summary
 but cannot tell which turn each fact came from. An index of "summary came from

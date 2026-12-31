@@ -44,7 +44,7 @@ use crate::agent::skills::SkillCatalog;
 use crate::agent::{Agent as HarnessAgent, EventSink, StopReason as HarnessStop, ToolCallView, ToolCategory};
 use crate::config::Config;
 use crate::mcp::McpTools;
-use crate::policy::{ModeCell, SessionMode, Workspace};
+use crate::policy::{Action, ModeCell, SessionMode, Workspace};
 use crate::llm::Usage;
 use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
 
@@ -309,6 +309,10 @@ struct AcpApprover {
     always_allowed: Arc<StdMutex<HashSet<String>>>,
     /// Without this, a client that never answers would stall the turn.
     timeout: std::time::Duration,
+    cancel: CancellationToken,
+    /// One question at a time: parallel subagents may want the same thing, and
+    /// the first answer can settle it for all.
+    asking: tokio::sync::Mutex<()>,
 }
 
 #[async_trait]
@@ -316,7 +320,16 @@ impl Approver for AcpApprover {
     async fn approve(&self, request: &ApprovalRequest) -> Decision {
         // An approval_id identifies the operation, so "always" sticks to it and
         // does not blanket-approve unrelated operations.
-        let signature = format!("{:?}:{}:{}", request.action, request.title, request.scope);
+        let signature = match request.action {
+            // The scope is the site, which counts as a whole.
+            Action::Fetch => format!("Fetch:{}", request.scope),
+            action => format!("{action:?}:{}:{}", request.title, request.scope),
+        };
+        let _turn = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Decision::Reject("cancelled".into()),
+            turn = self.asking.lock() => turn,
+        };
         if let Ok(allowed) = self.always_allowed.lock()
             && allowed.contains(&signature)
         {
@@ -341,6 +354,12 @@ impl Approver for AcpApprover {
             )]);
         }
         let tool_call = ToolCallUpdate::new(ToolCallId::new(approval_id), fields);
+        let for_session = match request.action {
+            Action::Fetch if !request.scope.contains("://") => {
+                format!("Allow {} for this session", request.scope)
+            }
+            _ => "Allow for this session".to_string(),
+        };
         let options = vec![
             PermissionOption::new(
                 PermissionOptionId::new("allow_once"),
@@ -349,7 +368,7 @@ impl Approver for AcpApprover {
             ),
             PermissionOption::new(
                 PermissionOptionId::new("allow_always"),
-                "Allow for this session",
+                for_session,
                 PermissionOptionKind::AllowAlways,
             ),
             PermissionOption::new(
@@ -418,12 +437,14 @@ pub async fn serve(config: Config) -> AcpResult<()> {
     let code = tokio::select! {
         result = serve_client(config) => {
             crate::mcp::stop_all();
+            crate::agent::improve::remove_copies();
             return result;
         }
         _ = terminate.recv() => 128 + libc::SIGTERM,
         _ = interrupt.recv() => 128 + libc::SIGINT,
     };
     crate::mcp::stop_all();
+    crate::agent::improve::remove_copies();
     // At once, as without a handler: returning would wait for the thread that
     // still reads from the client.
     std::process::exit(code)
@@ -870,6 +891,8 @@ fn handle_prompt(
         session_id: session.id.clone(),
         always_allowed: session.always_allowed.clone(),
         timeout: std::time::Duration::from_secs(server.config.console.approval_timeout_secs.max(1)),
+        cancel: cancel.clone(),
+        asking: tokio::sync::Mutex::new(()),
     });
 
     let registry = match ToolRegistry::new(

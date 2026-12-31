@@ -80,6 +80,8 @@ impl From<PersistedState> for ConversationState {
     fn from(persisted: PersistedState) -> Self {
         ConversationState {
             messages: persisted.messages,
+            // A resumed session starts without a cache to protect.
+            shown_notes: persisted.notes.clone(),
             notes: persisted.notes,
             summary: persisted.summary,
             instruction_dirs: persisted.instruction_dirs,
@@ -143,6 +145,12 @@ impl SessionStore {
             anyhow::bail!("session id contains unsafe characters: {session_id:?}");
         }
         Ok(self.root.join(format!("{session_id}.json")))
+    }
+
+    /// The folder for a session's tool output that was too long to show.
+    pub fn outputs(&self, session_id: &str) -> Option<PathBuf> {
+        self.path_for(session_id).ok()?;
+        Some(self.root.join("outputs").join(session_id))
     }
 
     /// Writes the session. Atomic: a partial write cannot be observed.
@@ -248,6 +256,51 @@ impl SessionStore {
     }
 }
 
+/// Most files kept per session. The oldest is dropped for a new one.
+const MAX_OUTPUTS: usize = 40;
+/// Folders not written to for this long are removed.
+const OUTPUTS_EXPIRE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Saves a tool's output as the next numbered file in `folder`.
+pub fn save_output(folder: &Path, text: &str) -> std::io::Result<PathBuf> {
+    // Subagents share the folder.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    let mut numbers: Vec<u64> = std::fs::read_dir(folder)?
+        .flatten()
+        .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse().ok())
+        .collect();
+    numbers.sort_unstable();
+    let next = numbers.last().map_or(1, |last| last + 1);
+    let file = |number: u64| folder.join(format!("{number}.txt"));
+    let surplus = (numbers.len() + 1).saturating_sub(MAX_OUTPUTS);
+    for number in numbers.into_iter().take(surplus) {
+        std::fs::remove_file(file(number))?;
+    }
+    // `read_file` takes a NUL byte as a sign of binary content.
+    write_private(&file(next), text.replace('\0', "\u{FFFD}").as_bytes())?;
+    if next == 1 {
+        expire_outputs(folder);
+    }
+    Ok(file(next))
+}
+
+/// Removes the output folders of sessions that ended long ago.
+fn expire_outputs(folder: &Path) {
+    let Some(entries) = folder.parent().and_then(|all| std::fs::read_dir(all).ok()) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > OUTPUTS_EXPIRE));
+        if old && entry.path() != folder {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Writes a file only its owner can read, even over a leftover with wider
 /// permissions.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -283,6 +336,27 @@ mod tests {
         state.summary = Some("earlier: setup".into());
         state.turns = 4;
         state
+    }
+
+    #[test]
+    fn saved_output_is_numbered_private_and_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        assert!(store.outputs("../x").is_none());
+        let old = store.outputs("old").unwrap();
+        save_output(&old, "x").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * OUTPUTS_EXPIRE;
+        std::fs::File::open(&old).unwrap().set_modified(long_ago).unwrap();
+
+        let folder = store.outputs("new").unwrap();
+        for _ in 0..MAX_OUTPUTS + 2 {
+            save_output(&folder, "a\0b").unwrap();
+        }
+        assert!(!old.exists());
+        assert!(!folder.join("2.txt").exists() && folder.join("3.txt").exists());
+        let last = folder.join(format!("{}.txt", MAX_OUTPUTS + 2));
+        assert_eq!(std::fs::read_to_string(&last).unwrap(), "a\u{FFFD}b");
+        assert_eq!(std::fs::metadata(&last).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[tokio::test]

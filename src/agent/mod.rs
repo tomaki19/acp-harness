@@ -3,6 +3,7 @@
 pub mod advise;
 pub mod context;
 pub mod decide;
+pub mod improve;
 pub mod instructions;
 pub mod models;
 pub mod prompt;
@@ -17,8 +18,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Limits, LlmConfig};
-use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit, Usage, UsageMeter};
-use crate::tools::{Approver, ToolOutcome, ToolRegistry};
+use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit, ToolCall, Usage, UsageMeter};
+use crate::tools::{Approver, Tail, ToolOutcome, ToolRegistry};
 
 use self::advise::{CONSULT, StuckDetector};
 use self::context::{Compaction, ConversationState, maybe_compact};
@@ -336,7 +337,7 @@ impl Agent {
             .skills()
             .load(&args)
             .await
-            .clamp(self.config.limits.max_tool_output_bytes, crate::tools::Tail::Light);
+            .clamp(registry.output_limit(), Tail::Light, None);
         sink.tool_finished(&view, &outcome);
         let body = if outcome.is_error {
             format!("[error] {}", outcome.output)
@@ -377,6 +378,7 @@ impl Agent {
         roles: &Roles,
     ) -> Result<TurnResult> {
         let limits = &Limits { context_budget: roles.context_budget, ..self.config.limits.clone() };
+        registry.set_window(limits.context_budget);
         let binding = &roles.driver;
         let mut iterations = 0usize;
         let mut last_text = String::new();
@@ -627,7 +629,8 @@ impl Agent {
             }
 
             let mut stuck = None;
-            for (index, call) in calls.iter().enumerate() {
+            let mut index = 0;
+            while index < calls.len() {
                 if cancel.is_cancelled() {
                     // Every call the assistant message announced needs an
                     // answer, or the transcript is malformed and strict
@@ -640,6 +643,27 @@ impl Agent {
                         usage: Usage::default(),
                     });
                 }
+                let group = &calls[index..index + side_by_side(&calls[index..])];
+                index += group.len();
+                if group.len() > 1 {
+                    let done = self
+                        .execute_together(
+                            group,
+                            &state.instruction_dirs,
+                            registry,
+                            &approver,
+                            cancel,
+                            sink,
+                            roles,
+                        )
+                        .await;
+                    for (call, (view, outcome)) in group.iter().zip(done) {
+                        stuck = detector.record(call, &outcome).or(stuck);
+                        add_result(state, call, &view, outcome, registry, &mut instructions).await;
+                    }
+                    continue;
+                }
+                let call = &group[0];
                 let mut view = describe_call(call);
                 // Without an advisor the name is unknown, like any other.
                 let advisor = roles.advisor.as_ref().filter(|_| view.name == CONSULT);
@@ -661,40 +685,18 @@ impl Agent {
                     }
                 } else {
                     sink.tool_started(&view);
-                    let outcome = self
-                        .execute_call(call, state, registry, approver.clone(), cancel, sink, roles)
-                        .await;
+                    let outcome = if view.name == "update_notes" {
+                        update_notes(call, state, sink)
+                    } else {
+                        let dirs = &state.instruction_dirs;
+                        self.execute_call(call, dirs, registry, approver.clone(), cancel, sink, roles)
+                            .await
+                    };
                     stuck = detector.record(call, &outcome).or(stuck);
                     outcome
                 };
                 sink.tool_finished(&view, &outcome);
-
-                let mut body = if outcome.is_error {
-                    format!("[error] {}", outcome.output)
-                } else {
-                    outcome.output
-                };
-                // The registry clamps file and command output on its way out.
-                // A subagent's answer, a research digest, and an advisor's
-                // reply are produced here instead, and every later request in
-                // the session pays for them again.
-                if matches!(view.name.as_str(), "task" | "research" | "delegate" | CONSULT) {
-                    body = clamp_produced_here(body, limits.max_tool_output_bytes);
-                }
-                if let Some(path) = instructions::touched_path(&view.name, &view.raw_input) {
-                    let found = instructions.discover(registry.workspace(), path);
-                    if !found.is_empty() {
-                        // A write may be the first contact with a directory,
-                        // so the model is told to check what it just did.
-                        body.push_str(
-                            "\n\n[harness: this directory has its own project instructions, now \
-                             listed in your system prompt. Follow them from here on, and correct this \
-                             step if it does not.]",
-                        );
-                        state.instruction_dirs.extend(found);
-                    }
-                }
-                state.push(Message::tool_result(call.id.clone(), body));
+                add_result(state, call, &view, outcome, registry, &mut instructions).await;
             }
 
             // Only after the whole batch, whose results must stay together, and
@@ -731,49 +733,81 @@ impl Agent {
         }
     }
 
-    /// Executes one tool call, including the two tools the loop owns.
+    /// Runs calls that do not affect each other at the same time. The results
+    /// come back in the order of the calls.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_together(
+        &self,
+        calls: &[ToolCall],
+        instruction_dirs: &[std::path::PathBuf],
+        registry: &ToolRegistry,
+        approver: &Arc<dyn Approver>,
+        cancel: &CancellationToken,
+        sink: &dyn EventSink,
+        roles: &Roles,
+    ) -> Vec<(ToolCallView, ToolOutcome)> {
+        // Subagents share the limit that keeps `research` from flooding an endpoint.
+        let gate = tokio::sync::Semaphore::new(self.config.research.concurrency.max(1));
+        let runs = calls.iter().map(|call| {
+            let gate = &gate;
+            async move {
+                let _permit = match call.function.name.as_str() {
+                    "task" => gate.acquire().await.ok(),
+                    _ => None,
+                };
+                let view = describe_call(call);
+                if cancel.is_cancelled() {
+                    let outcome = ToolOutcome::err("cancelled before it ran");
+                    return (view, outcome);
+                }
+                sink.tool_started(&view);
+                let outcome = self
+                    .execute_call(
+                        call,
+                        instruction_dirs,
+                        registry,
+                        approver.clone(),
+                        cancel,
+                        sink,
+                        roles,
+                    )
+                    .await;
+                sink.tool_finished(&view, &outcome);
+                (view, outcome)
+            }
+        });
+        futures_util::future::join_all(runs).await
+    }
+
+    /// Executes one tool call, including the tools the loop owns.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_call(
         &self,
-        call: &crate::llm::ToolCall,
-        state: &mut ConversationState,
+        call: &ToolCall,
+        instruction_dirs: &[std::path::PathBuf],
         registry: &ToolRegistry,
         approver: Arc<dyn Approver>,
         cancel: &CancellationToken,
         sink: &dyn EventSink,
         roles: &Roles,
     ) -> ToolOutcome {
-        let raw_args = call.function.arguments.trim();
-        let args: Value = if raw_args.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            match serde_json::from_str(raw_args) {
-                Ok(value) => value,
-                Err(error) => {
-                    return ToolOutcome::err(format!(
-                        "arguments were not valid JSON ({error}). Raw arguments: {}",
-                        call.function.arguments
-                    ));
-                }
-            }
+        let args = match parse_arguments(call) {
+            Ok(args) => args,
+            Err(refusal) => return refusal,
         };
 
         match call.function.name.as_str() {
-            "update_notes" => {
-                let Some(content) = args.get("content").and_then(Value::as_str) else {
-                    return ToolOutcome::err("missing required argument: content");
-                };
-                state.notes = Some(content.to_string());
-                sink.notes_updated(content);
-                ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
-            }
             "delegate" if registry.refused_by_mode("delegate").is_some() => {
                 ToolOutcome::err("delegate is not available in plan mode, which only reads.")
             }
             "delegate" => self.delegate_to_peer(&args, registry, approver.clone(), cancel).await,
             "research" => {
-                self.fan_out(&args, registry, approver.clone(), cancel, roles, &state.instruction_dirs)
+                self.fan_out(&args, registry, approver.clone(), cancel, roles, instruction_dirs)
                     .await
             },
+            "improve" if registry.depth() == 0 && registry.refused_by_mode("improve").is_none() => {
+                improve::run(&args, &call.id, registry, approver, cancel, sink, roles).await
+            }
             "task" => {
                 let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                     return ToolOutcome::err("missing required argument: prompt");
@@ -791,7 +825,7 @@ impl Agent {
                         approver,
                         cancel,
                         roles,
-                        &state.instruction_dirs,
+                        instruction_dirs,
                     )
                     .await
                 {
@@ -980,7 +1014,8 @@ impl Agent {
             let approver = approver.clone();
             let brief = format!(
                 "You are one branch of a parallel investigation. Answer only this question, \
-                 concisely and with evidence from the workspace. If you cannot answer it, say \
+                 concisely and with evidence from the workspace. Only the first {excerpt} \
+                 characters of your answer are read, so begin with the conclusion. If you cannot answer it, say \
                  what you found and what blocked you.\n\nQuestion: {question}"
             );
             let sub_registry = match registry.for_subagent() {
@@ -1119,7 +1154,7 @@ fn system_message(
         instructions: &instructions.render(registry.workspace()),
         skills: &registry.skills().render(),
         mode: registry.mode(),
-        notes: state.notes.as_deref(),
+        notes: state.shown_notes.as_deref(),
         summary: state.summary.as_deref(),
     }))
 }
@@ -1152,29 +1187,79 @@ async fn run_branch(
     Ok((result.text, result.stop_reason))
 }
 
-/// Clamps a result the agent produced itself.
-///
-/// [`ToolOutcome::clamp`] covers everything the registry runs. These results —
-/// a subagent's answer, a research digest, an advisor's reply — are generated
-/// in the loop instead, so nothing has bounded them before they enter history
-/// and get re-sent on every later request. Unlike a file there is nothing to
-/// page through, so the marker says the middle was dropped rather than pointing
-/// at `offset` and `limit`.
-fn clamp_produced_here(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let head_end = crate::tools::floor_boundary(&text, max_bytes * 3 / 4);
-    let tail_start = crate::tools::ceil_boundary(&text, text.len() - max_bytes / 4);
-    format!(
-        "{}\n… [{} bytes omitted from the middle of this result] …\n{}",
-        &text[..head_end],
-        tail_start - head_end,
-        &text[tail_start..]
-    )
+/// How many calls at the start of `calls` can run at the same time: those that
+/// only read, and subagents, which share nothing with each other. At least one.
+fn side_by_side(calls: &[ToolCall]) -> usize {
+    const INDEPENDENT: [&str; 6] =
+        ["read_file", "list_dir", "search_files", "fetch_url", "skill", "task"];
+    let together = calls.iter().take_while(|c| INDEPENDENT.contains(&c.function.name.as_str()));
+    together.count().max(1)
 }
 
-fn truncate_chars(text: &str, limit: usize) -> String {    if text.len() <= limit {
+fn parse_arguments(call: &ToolCall) -> Result<Value, ToolOutcome> {
+    let raw = call.function.arguments.trim();
+    if raw.is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    serde_json::from_str(raw).map_err(|error| {
+        ToolOutcome::err(format!(
+            "arguments were not valid JSON ({error}). Raw arguments: {}",
+            call.function.arguments
+        ))
+    })
+}
+
+fn update_notes(call: &ToolCall, state: &mut ConversationState, sink: &dyn EventSink) -> ToolOutcome {
+    let args = match parse_arguments(call) {
+        Ok(args) => args,
+        Err(refusal) => return refusal,
+    };
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return ToolOutcome::err("missing required argument: content");
+    };
+    state.notes = Some(content.to_string());
+    sink.notes_updated(content);
+    ToolOutcome::ok(format!("notes replaced ({} bytes)", content.len()))
+}
+
+/// Puts a call's result into the history.
+async fn add_result(
+    state: &mut ConversationState,
+    call: &ToolCall,
+    view: &ToolCallView,
+    mut outcome: ToolOutcome,
+    registry: &ToolRegistry,
+    instructions: &mut ProjectInstructions,
+) {
+    // The registry shortens what it runs. A subagent's answer, a digest, and an
+    // advisor's reply are produced by the loop instead, and every later request
+    // in the session pays for them again.
+    if matches!(view.name.as_str(), "task" | "research" | "delegate" | "improve" | CONSULT) {
+        outcome = registry.shorten(outcome, Tail::Unpaged).await;
+    }
+    let mut body = if outcome.is_error {
+        format!("[error] {}", outcome.output)
+    } else {
+        outcome.output
+    };
+    if let Some(path) = instructions::touched_path(&view.name, &view.raw_input) {
+        let found = instructions.discover(registry.workspace(), path);
+        if !found.is_empty() {
+            // A write may be the first contact with a directory, so the model
+            // is told to check what it just did.
+            body.push_str(
+                "\n\n[harness: this directory has its own project instructions, now \
+                 listed in your system prompt. Follow them from here on, and correct this \
+                 step if it does not.]",
+            );
+            state.instruction_dirs.extend(found);
+        }
+    }
+    state.push(Message::tool_result(call.id.clone(), body));
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
         return text.to_string();
     }
     let mut end = limit;
@@ -1190,7 +1275,7 @@ fn truncate_chars(text: &str, limit: usize) -> String {    if text.len() <= limi
 /// call. Returning from the middle of a batch leaves the rest unanswered, and a
 /// strict endpoint then rejects every subsequent request in the session — the
 /// failure surfaces much later than its cause.
-fn answer_unexecuted(state: &mut ConversationState, calls: &[crate::llm::ToolCall], reason: &str) {
+fn answer_unexecuted(state: &mut ConversationState, calls: &[ToolCall], reason: &str) {
     for call in calls {
         state.push(Message::tool_result(
             call.id.clone(),
@@ -1206,7 +1291,7 @@ fn normalise_answer(text: &str) -> String {
 }
 
 /// Human-readable summary of a tool call, used for the title shown in clients.
-fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
+fn describe_call(call: &ToolCall) -> ToolCallView {
     let raw_input: Value = serde_json::from_str(&call.function.arguments)
         .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));
     let name = call.function.name.clone();
@@ -1243,6 +1328,10 @@ fn describe_call(call: &crate::llm::ToolCall) -> ToolCallView {
             raw_input.get("name").and_then(Value::as_str).unwrap_or_default()
         ),
         "task" => "Delegate subtask".to_string(),
+        "improve" => format!(
+            "Improve: {}",
+            raw_input.get("goal").and_then(Value::as_str).unwrap_or_default()
+        ),
         other if other.starts_with(crate::mcp::PREFIX) => {
             other[crate::mcp::PREFIX.len()..].replacen("__", ": ", 1)
         }
@@ -1292,18 +1381,14 @@ mod tests {
     }
 
     #[test]
-    fn a_long_answer_produced_here_is_clamped_but_keeps_both_ends() {
-        // A subagent answer or a research digest enters history at whatever
-        // size it has, and every later request pays for it again.
-        let short = "the answer".to_string();
-        assert_eq!(clamp_produced_here(short.clone(), 100), short);
-
-        let body = format!("INTRO{}OUTRO", "x".repeat(4000));
-        let clamped = clamp_produced_here(body.clone(), 400);
-        assert!(clamped.len() < 600, "{}", clamped.len());
-        assert!(clamped.starts_with("INTRO"));
-        assert!(clamped.ends_with("OUTRO"));
-        assert!(clamped.contains("bytes omitted from the middle"), "{clamped}");
+    fn only_neighbouring_independent_calls_run_together() {
+        let calls = |names: &[&str]| -> Vec<ToolCall> {
+            names.iter().map(|name| ToolCall::made_here(name, &serde_json::json!({}))).collect()
+        };
+        assert_eq!(side_by_side(&calls(&["task", "read_file", "task", "write_file", "task"])), 3);
+        assert_eq!(side_by_side(&calls(&["write_file", "read_file"])), 1);
+        assert_eq!(side_by_side(&calls(&["run_command"])), 1);
+        assert_eq!(side_by_side(&calls(&["mcp__a__b", "mcp__a__c"])), 1);
     }
 
     #[test]

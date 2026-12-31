@@ -5,7 +5,7 @@ description: How a prompt travels from an ACP client through the agent loop, the
 tags: [architecture, flow, acp]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:57:00Z
 ---
 
 # The layer stack
@@ -13,7 +13,7 @@ generated:
 | Layer | File | Knows about ACP? | Knows about HTTP? |
 |---|---|---|---|
 | `acp` | `src/acp/mod.rs` | yes | no |
-| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs`, `roles.rs`, `decide.rs`, `advise.rs` | no | no |
+| `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs`, `roles.rs`, `decide.rs`, `advise.rs`, `improve.rs` | no | no |
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `browser.rs` | no | only in `fetch_url` |
 | `mcp` | `src/mcp.rs` | only the `McpServer` type | through `rmcp` |
@@ -39,7 +39,7 @@ full turn with `NullSink` and `AutoApprover` and never open a socket.
        c llm.stream(request, cancel)      → LlmEvent::Text / Reasoning deltas
        d sink.text / sink.reasoning       → acp sends session/update chunks
        e if the turn has tool calls:
-           for each call, in arrival order:
+           for each call, reads and subagents side by side:
            tools.execute(name, args, cancel, approver)
              policy::resolve(path)        → canonical path inside a root
              gate(action, ...)            → approver.approve → ACP permission request
@@ -87,7 +87,7 @@ refuses the action rather than hanging the turn forever.
   completions) and one client. A trait would add a type parameter to everything
   for a second implementation that does not exist.
 - **No plugin system for tools.** Adding a tool is a `match` arm and a
-  `ToolDefinition`; a registry abstraction would not pay for itself at thirteen
+  `ToolDefinition`; a registry abstraction would not pay for itself at fourteen
   tools.
 - **No filesystem abstraction.** Tools call `tokio::fs` directly through
   `Workspace` helpers. When directory-handle access lands, it replaces the
