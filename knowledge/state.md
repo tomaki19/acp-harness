@@ -65,7 +65,7 @@ The harness is installed for the user and configured in two profiles:
 
 | What | Where |
 |---|---|
-| Binary | `~/.local/bin/acp-harness` (v0.1.0, on `PATH`), from the packaged tarball |
+| Binary | `~/.local/bin/acp-harness` (v0.2.0, on `PATH`), from the release build |
 | Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
 | Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
 
