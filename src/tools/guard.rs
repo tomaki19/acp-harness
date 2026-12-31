@@ -13,7 +13,7 @@ use super::fs::SKIP_DIRS;
 use crate::policy::is_secret_path;
 
 /// Files and folders that configure programs outside the sandbox.
-const CONFIGURES: [&str; 17] = [
+const CONFIGURES: [&str; 23] = [
     ".vscode",
     ".idea",
     ".husky",
@@ -24,6 +24,12 @@ const CONFIGURES: [&str; 17] = [
     ".claude",
     ".agents",
     ".github",
+    ".gitlab-ci.yml",
+    ".circleci",
+    ".buildkite",
+    ".drone.yml",
+    ".travis.yml",
+    ".woodpecker",
     ".githooks",
     ".gitmodules",
     ".mcp.json",
@@ -37,6 +43,8 @@ const CONFIGURES_GIT: [&str; 4] = ["hooks", "config", "config.worktree", "info"]
 /// Parts of a repository's data without configuration, and with many files.
 const SKIP_IN_GIT: [&str; 5] = ["objects", "refs", "logs", "lfs", "worktrees"];
 
+const MAX_DEPTH: usize = 24;
+
 #[derive(Debug, Default)]
 pub struct Guard {
     /// Shown as empty.
@@ -46,6 +54,8 @@ pub struct Guard {
     pub fixed: Vec<PathBuf>,
     /// What each protected name is, by device and inode.
     pub(super) identities: BTreeMap<PathBuf, (u64, u64)>,
+    /// Folders whose content the walk could not see.
+    pub(super) unseen: Vec<PathBuf>,
 }
 
 impl Guard {
@@ -53,7 +63,7 @@ impl Guard {
         let mut guard = Self::default();
         for root in roots {
             guard.protect_repository(roots, root);
-            let walker = walkdir::WalkDir::new(root).min_depth(1).max_depth(24).into_iter();
+            let walker = walkdir::WalkDir::new(root).min_depth(1).max_depth(MAX_DEPTH).into_iter();
             let walker = walker.filter_entry(|entry| {
                 let name = entry.file_name().to_string_lossy();
                 // Its `modules` holds the repositories of submodules.
@@ -64,7 +74,16 @@ impl Guard {
             });
             for entry in walker {
                 // What cannot be listed here cannot be read by the command either.
-                let Ok(entry) = entry else { continue };
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        guard.unseen.extend(error.path().map(Path::to_path_buf));
+                        continue;
+                    }
+                };
+                if entry.depth() == MAX_DEPTH && entry.file_type().is_dir() {
+                    guard.unseen.push(entry.path().to_path_buf());
+                }
                 let (name, path) = (entry.file_name().to_string_lossy(), entry.path());
                 if entry.file_type().is_dir() && is_repository(path) {
                     guard.fixed.push(path.to_path_buf());
@@ -93,8 +112,8 @@ impl Guard {
     }
 
     fn protect(&mut self, roots: &[PathBuf], path: &Path) {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else { return };
-        self.identities.insert(path.to_path_buf(), (metadata.dev(), metadata.ino()));
+        let Some(id) = identity(path) else { return };
+        self.identities.insert(path.to_path_buf(), id);
         if let Some(real) = inside(roots, path) {
             self.read_only.push(real);
         }
@@ -108,8 +127,18 @@ impl Guard {
         changed.map(|(path, _)| path.clone()).collect()
     }
 
-    pub fn had(&self, path: &Path) -> bool {
-        self.identities.contains_key(path)
+    /// Whether something in `after` was, or may have been, there before: under
+    /// this name, under another one if its folder was renamed, or unseen.
+    pub fn had(&self, path: &Path, after: &Self) -> bool {
+        let moved = after.identities.get(path).is_some_and(|id| self.identities.values().any(|old| old == id));
+        moved
+            || self.identities.contains_key(path)
+            || self.unseen.iter().any(|folder| path.starts_with(folder))
+    }
+
+    /// Whether a protected name is still the file that was found.
+    pub fn still_has(&self, path: &Path) -> bool {
+        identity(path).is_some_and(|id| self.identities.get(path) == Some(&id))
     }
 
     /// Mounts, to come after those of the workspace.
@@ -153,6 +182,11 @@ impl Guard {
         }
         text
     }
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 /// Whether git would take a folder for a repository's data, now or once a
@@ -204,8 +238,23 @@ mod tests {
         std::fs::write(root.join(".mcp.json"), "x").unwrap();
         std::fs::rename(root.join("app/.vscode"), root.join("old")).unwrap();
         std::fs::create_dir(root.join("app/.vscode")).unwrap();
-        let changed = guard.changed(&Guard::of(&roots));
+        let after = Guard::of(&roots);
+        let changed = guard.changed(&after);
         assert_eq!(changed, [root.join(".mcp.json"), root.join("app/.vscode")]);
-        assert!(guard.had(&changed[1]) && !guard.had(&changed[0]));
+        assert!(guard.had(&changed[1], &after) && !guard.had(&changed[0], &after));
+
+        assert!(after.still_has(&changed[0]));
+        std::fs::write(root.join("mine"), "x").unwrap();
+        std::fs::rename(root.join("mine"), &changed[0]).unwrap();
+        assert!(!after.still_has(&changed[0]), "the user replaced it meanwhile");
+
+        // The user's own, under a new name.
+        std::fs::rename(root.join("app"), root.join("app2")).unwrap();
+        let moved = Guard::of(&roots);
+        assert_eq!(after.changed(&moved).last(), Some(&root.join("app2/.vscode")));
+        assert!(after.had(&root.join("app2/.vscode"), &moved));
+
+        let hidden = Guard { unseen: vec![root.join("app2")], ..Guard::default() };
+        assert!(hidden.had(&root.join("app2/.vscode"), &moved));
     }
 }

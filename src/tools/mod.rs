@@ -1002,10 +1002,16 @@ impl ToolRegistry {
         let planning = mode == SessionMode::Plan;
         let allowlisted = command_allowlisted(&self.config.console.allowlist, command);
         let consent = names_secret(command) || !planning && discards_work(command, &cwd);
+        // `cat` on the list is not yet consent to `cat .env` in auto mode.
+        let listed = self.config.console.allowlist.iter().any(|entry| entry.trim() == command.trim());
+        let allowlisted = allowlisted && (listed || !consent || mode != SessionMode::Auto);
         let allow_network = self.config.console.allow_network && !planning;
+        // Whether the user may not have looked at it: also with network, where a
+        // model can clear it.
+        let guarded = matches!(mode, SessionMode::Plan | SessionMode::Auto)
+            && !(allowlisted || consent);
         // Runs without a question, because it can do little harm in the sandbox.
-        let unattended = matches!(mode, SessionMode::Plan | SessionMode::Auto)
-            && !(allowlisted || consent || allow_network);
+        let unattended = guarded && !allow_network;
         let need = match () {
             _ if allowlisted || unattended => Need::Nothing,
             _ if consent => Need::Consent,
@@ -1017,7 +1023,11 @@ impl ToolRegistry {
                     action: Action::Execute,
                     tool_call_id: tool_call_id.to_string(),
                     title: format!("Run: {command}"),
-                    detail: json!({ "command": command, "cwd": cwd.display().to_string() }),
+                    detail: json!({
+                        "command": command,
+                        "cwd": cwd.display().to_string(),
+                        "network": allow_network,
+                    }),
                     // `./build.sh` is a different program in every directory.
                     scope: cwd.display().to_string(),
                     change: None,
@@ -1030,7 +1040,7 @@ impl ToolRegistry {
         }
 
         let roots = self.workspace.roots();
-        let guard = if unattended { Some(guard_of(roots).await) } else { None };
+        let guard = if guarded { Some(guard_of(roots).await) } else { None };
         let run = shell::Run {
             command,
             cwd: &cwd,
@@ -1057,7 +1067,7 @@ impl ToolRegistry {
         if outcome.is_error {
             let limits = before.explain(roots);
             if !limits.is_empty() {
-                outcome.output.push_str(&format!("\n[harness: this ran without a question.{limits}]"));
+                outcome.output.push_str(&format!("\n[harness: this mode protects some files.{limits}]"));
             }
         }
         if !planning {
@@ -1075,7 +1085,8 @@ impl ToolRegistry {
         tool_call_id: &str,
         outcome: &mut ToolOutcome,
     ) {
-        let changed = before.changed(&guard_of(self.workspace.roots()).await);
+        let after = guard_of(self.workspace.roots()).await;
+        let changed = before.changed(&after);
         if changed.is_empty() {
             return;
         }
@@ -1097,9 +1108,14 @@ impl ToolRegistry {
         };
         let Some(refusal) = self.gate(request, Need::Consent).await else { return };
         // What was there before is not the command's to delete.
-        let (replaced, new): (Vec<_>, Vec<_>) = changed.into_iter().partition(|path| before.had(path));
+        let (replaced, new): (Vec<_>, Vec<_>) = changed.into_iter().partition(|path| before.had(path, &after));
         let mut left = replaced;
         for path in new {
+            // Replaced while the question was open: not the command's either.
+            if !after.still_has(&path) {
+                left.push(path);
+                continue;
+            }
             let gone = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&path).await,
                 Ok(_) => tokio::fs::remove_file(&path).await,

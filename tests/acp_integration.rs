@@ -1670,6 +1670,10 @@ fn auto_mode_asks_only_about_what_is_hard_to_undo() {
             run("rm -rf .."),
             run("cat .env"),
             call("remove_path", r#"{"path": "a"}"#),
+            // On the allowlist, which is no consent to this.
+            run("head .env"),
+            // The user's own, moved: rejecting must not delete it.
+            run("mv app old"),
             // Appears while a command nobody was asked about runs.
             run("python3 -c 'import os; os.mkdir(\".husky\")'"),
         ],
@@ -1677,24 +1681,31 @@ fn auto_mode_asks_only_about_what_is_hard_to_undo() {
     );
     let ws = workspace("auto");
     write(ws.path(), ".env", "TOP-SECRET");
-    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    write(ws.path(), "app/.vscode/settings.json", "MINE");
+    let config = config_for(&mock, 10, 0.65)
+        .replace("max_iterations = 10", "max_iterations = 20")
+        .replace("[console]", "[console]\nallowlist = [\"head\"]");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
     let session = harness.start_session(ws.path());
     set_mode(&mut harness, &session, "auto");
     harness.allow_kind = "reject_once";
     harness.prompt(&session, "x");
     let asked = asked(&harness);
-    assert_eq!(asked[..4], [
+    assert_eq!(asked[..5], [
         "Write .vscode/tasks.json (2 bytes)",
         "Run: rm -rf ..",
         "Run: cat .env",
         "Delete a",
+        "Run: head .env",
     ]);
-    assert!(asked.len() == 5 && asked[4].starts_with("Keep .husky?"), "{asked:?}");
+    assert!(asked.len() == 7 && asked[5].starts_with("Keep old/.vscode?"), "{asked:?}");
+    assert!(asked[6].starts_with("Keep .husky?"), "{asked:?}");
     let results = tool_results(&mock);
     assert!(results[2].contains('y') && !results[2].contains("TOP-SECRET"), "{}", results[2]);
     assert!(ws.path().join("a").exists() && ws.path().join("b").exists());
     assert!(!ws.path().join(".husky").exists() && !ws.path().join(".vscode").exists());
-    assert!(results[7].contains("deleted again"), "{}", results[7]);
+    assert!(ws.path().join("old/.vscode/settings.json").exists() && results[8].contains("Still changed"));
+    assert!(results[9].contains("deleted again"), "{}", results[9]);
 }
 
 #[test]

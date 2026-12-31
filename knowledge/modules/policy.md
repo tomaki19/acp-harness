@@ -116,8 +116,10 @@ running turn.
 - `Plan` holds even under `approval = "never"`. It is a list of what is allowed, so a
   new tool is refused until someone thought about it.
 - `Auto` always asks for a command that `names_secret` or `discards_work` recognises:
-  `rm`, `git reset --hard`, `git push` and the like. Both read only the text of the
+  `rm`, `git reset --hard`, `git clean -f` and the like. Both read only the text of the
   command. They are there to ask in time, not to contain it; that is the sandbox's job.
+- `Auto` does not ask about reads and searches even under `approval = "always"`, and under
+  `never` even `DontAsk` refuses nothing: only what would be asked is refused.
 - Modelled on [Claude Code's modes](https://code.claude.com/docs/en/permission-modes),
   with two deliberate differences: `Auto` asks where Claude Code blocks, and there is
   no mode that skips every check (`approval = "never"` exists for tests).

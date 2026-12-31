@@ -64,7 +64,8 @@ The session's mode comes before that: plan mode refuses a tool before the gate. 
 
 # Unattended commands
 
-A command that auto or plan mode runs without a question gets a `Guard`
+In auto and plan mode a command gets a `Guard`, unless the user consented to it by the
+allowlist or because it names a secret or discards work
 (`src/tools/guard.rs`), built from a walk through the workspace:
 
 - Files that usually hold secrets are covered with `/dev/null`. `.git/config` is not,
@@ -74,7 +75,8 @@ A command that auto or plan mode runs without a question gets a `Guard`
   of their own, so that they cannot be renamed away.
 - A mount cannot protect what does not exist, so the walk is repeated afterwards. The
   user is asked whether to keep what is new, and it is deleted if not. Something that was
-  there before and was replaced is reported and never deleted.
+  there before, was moved, or cannot be ruled out to have been there, is reported and
+  never deleted. So is what changed while the question was open.
 
 `node_modules`, `target` and the other `SKIP_DIRS` are not searched.
 

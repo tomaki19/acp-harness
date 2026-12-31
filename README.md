@@ -87,8 +87,12 @@ in `session.mode`, which only your own configuration can set.
 
 A command that Auto or Plan runs without asking sees files that usually hold secrets as
 empty. It cannot change files that configure other programs, such as `.git/hooks`,
-`.vscode` or `.github`; if it creates one, you are asked whether to keep it. With
-`console.allow_network = true`, Auto asks before every command. What a command
+`.vscode` or `.github`; if it creates one, you are asked whether to keep it. Folders
+such as `node_modules`, `target` and `dist` are not searched for either. With
+`console.allow_network = true`, Auto asks before every command that the model below
+does not clear, and protects the same files. A command on your allowlist runs
+unprotected, but Auto still asks if it names a secret or discards work, unless exactly
+that command is listed. Overwriting a file counts as an edit. What a command
 *does* is judged from its text, so a script or build step can still delete or
 overwrite files in the workspace. Commit first.
 

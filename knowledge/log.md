@@ -7,7 +7,9 @@
   [policy](/modules/policy.md#session-modes), [tools](/modules/tools.md#unattended-commands),
   [agent](/modules/agent.md), [acp](/modules/acp.md), [config](/modules/config.md),
   [invariants](/invariants.md#session-modes) and
-  [open questions](/operations/open-questions.md).
+  [open questions](/operations/open-questions.md). A review found that allowlisted
+  commands and those with network lost the protection, and that a refusal could delete a
+  file the command had only moved. Fixed with tests, except the network case.
 * **Update**: Version 0.2.0, after a review for safety, efficiency and the agent shapes.
   Consent and the sandbox's home directory in [policy](/modules/policy.md),
   [tools](/modules/tools.md) and [invariants](/invariants.md); compaction, prompt cache,

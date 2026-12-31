@@ -539,15 +539,17 @@ fn git_discards(verb: &str, args: &[&str], cwd: &Path) -> bool {
         "branch" => short('D') || short('M') || has(&["--force", "--delete"]) || short('d') || short('f'),
         "checkout" => {
             let names: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-            // Naming a file, not a branch, puts back its old content.
-            let file = names.iter().any(|name| cwd.join(name).exists());
+            // Naming a file, not a branch, puts back its old content. After a
+            // `cd` it is not found here, but most have a dot in the name.
+            let pattern = |name: &str| name.starts_with(':') || name.contains(['*', '?', '[', '.']);
+            let file = names.iter().any(|name| pattern(name) || cwd.join(name).exists());
             let creates = short('b') || has(&["--orphan"]);
             short('f') || short('B') || has(&["--force", "--"]) || file || names.len() > 1 && !creates
         }
         "worktree" => has(&["remove", "prune"]),
         "reflog" => has(&["expire", "delete"]),
         "gc" => args.iter().any(|arg| arg.starts_with("--prune")),
-        "update-ref" | "filter-branch" | "filter-repo" => true,
+        "push" | "update-ref" | "filter-branch" | "filter-repo" | "read-tree" | "checkout-index" => true,
         _ => false,
     }
 }
@@ -621,7 +623,8 @@ mod tests {
             "rm -rf src", "cd src && /bin/rm a", "find . -name '*.o' -delete", "sh -c 'rm a'",
             "ls | xargs rm", "echo $(rm a)", "git rm a", "git reset --hard", "git -C sub reset --hard HEAD~1",
             "git checkout -- .", "git checkout sub/a.txt", "git checkout HEAD a", "git checkout -f main",
-            "git restore a", "git restore -SW a", "git clean -fd", "git stash drop", "git branch -D x",
+            "git push --force", "git checkout :/", "cd sub && git checkout a.txt",
+            "git read-tree -u --reset HEAD", "git restore a", "git restore -SW a", "git clean -fd", "git stash drop", "git branch -D x",
             "git switch --discard-changes main", "make && git -c a.b=c stash clear",
         ] {
             assert!(discards_work(command, dir.path()), "{command}");
@@ -630,7 +633,7 @@ mod tests {
             "cargo test", "git status", "git reset HEAD a", "git restore --staged a", "git clean -nd",
             "git checkout main", "git checkout -b new", "git checkout -b new main", "git switch main",
             "git commit -am done", "git stash", "git stash pop", "git branch new", "git log -- a",
-            "docker run --rm x", "npm run format", "git push origin main",
+            "docker run --rm x", "npm run format",
         ] {
             assert!(!discards_work(command, dir.path()), "{command}");
         }
