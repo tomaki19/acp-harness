@@ -73,14 +73,36 @@ diagnose a client integration.
 advice of a virtual model. Counts come from the endpoint and are left out if it
 reports none; the context figure is then an estimate. Cost is not reported.
 
-**Modes.** The client can switch a session between three modes, also while a turn
-is running. The choice is kept when the session is loaded again.
+**Modes.** The client can switch a session between five modes, also while a turn
+is running. The choice is kept when the session is loaded again. New sessions start
+in `session.mode`, which only your own configuration can set.
 
 | mode | effect |
 | --- | --- |
-| Ask (default) | asks as `console.approval` says |
-| Accept edits | writes and edits files without asking, except paths with a part starting with a dot (`.git`, `.github`, `.env`); deletions, commands and MCP tools still ask |
-| Plan | only reads, and answers with a plan; every changing tool, command, MCP tool and `delegate` is refused, whatever `console.approval` says |
+| Ask (`default`) | asks as `console.approval` says |
+| Accept edits (`accept-edits`) | writes and edits files without asking, except paths with a part starting with a dot (`.git`, `.github`, `.env`); deletions, commands and MCP tools still ask |
+| Plan (`plan`) | changes nothing in the workspace, whatever `console.approval` says. Commands run with the workspace read-only and without network. The finished plan is shown to you, and you choose whether to start, and in which mode |
+| Auto (`auto`) | as Accept edits, and commands run without asking, in the sandbox without network. Asks before deleting, discarding uncommitted work, reading secrets, new sites and MCP tools |
+| Don't ask (`dont-ask`) | never asks: what would need a question is refused, except allowlisted commands and sites |
+
+A command that Auto or Plan runs without asking sees files that usually hold secrets as
+empty. It cannot change files that configure other programs, such as `.git/hooks`,
+`.vscode` or `.github`; if it creates one, you are asked whether to keep it. With
+`console.allow_network = true`, Auto asks before every command. What a command
+*does* is judged from its text, so a script or build step can still delete or
+overwrite files in the workspace. Commit first.
+
+Auto can also let a small model decide about new sites, MCP tools and commands with
+network access. It is off by default. It sees your last messages and the action, but
+no tool output, and can only spare you a question: if it answers "risky", nothing
+usable, or too late, you are asked.
+
+```toml
+[auto]
+model = "default/your-small-model"
+```
+
+Measure a model first, with `--check-decisions` (see [virtual models](#virtual-models)).
 
 **Slash commands.** Every skill is offered to the client as `/name`. A prompt that
 starts with it loads the skill before the model answers, and the rest of the line is
@@ -237,7 +259,7 @@ stays with the driver. After three of those in a row, decisions are off for the
 session. Requests carry `reasoning_effort = "none"`, because a model that thinks
 first is too slow for a one-word answer; set it to `""` if the endpoint refuses
 the field. Prefer a small model that stays loaded next to the driver, and compare
-candidates on 40 built-in examples first:
+candidates on 60 built-in examples first (20 of them are for auto mode):
 
 ```sh
 acp-harness --check-decisions default/a-small-model --check-decisions default/another
@@ -346,6 +368,7 @@ max_copy_bytes = 2147483648
 | `run_command` | run a shell command |
 | `fetch_url` | read a web page as text |
 | `update_notes` | maintain persistent notes |
+| `propose_plan` | show the finished plan for approval (plan mode only) |
 | `skill` | load a skill's instructions or a bundled file |
 | `task` | delegate to a fresh copy of this loop |
 | `delegate` | hand work to a different ACP agent |

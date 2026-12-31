@@ -30,6 +30,11 @@ between it and another site.
 under test runs inside the score command. It can recognise the test, or print a last
 line of its own. Files that the first run writes itself are not protected either.
 
+**Auto mode judges a command by its text.** A script, a build step or `python -c` can
+delete or overwrite workspace files unasked, and print a secret kept under an ordinary
+name. `git remote -v` shows a token in a remote's address. The sandbox limits the damage to
+the workspace; a snapshot before each unattended command would undo it.
+
 **`AGENTS.md` loads without approval, even under `always`.** It is treated as part
 of opening the project, but its text comes from the repository. A trust prompt
 the first time a workspace is opened would be the stricter alternative.

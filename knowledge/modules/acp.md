@@ -86,8 +86,12 @@ Stop reason mapping:
 
 # Modes, commands and MCP servers
 
-- **Modes**: `default`, `accept-edits`, `plan`; what they mean is in
-  [policy](/modules/policy.md#session-modes). Stored with the transcript.
+- **Modes**: `default`, `accept-edits`, `plan`, `auto`, `dont-ask`; what they mean is in
+  [policy](/modules/policy.md#session-modes). Stored with the transcript; a new session
+  starts in `session.mode`.
+- **A plan** is approved through `session/request_permission` with kind `switch_mode`. The
+  option ids are mode ids, or `keep-planning`. The client learns the new mode from a
+  `current_mode_update`.
 - **Commands**: `announce_commands` sends the user's skills after `session/new` and
   `session/load`, even an empty list. How a `/name` prompt runs is in
   [agent](/modules/agent.md#skills).

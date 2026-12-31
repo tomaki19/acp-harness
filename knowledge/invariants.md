@@ -128,7 +128,15 @@ steps to steal a key: read it, and send it out.
 # Session modes
 
 **Plan mode changes nothing, whatever `console.approval` says.** Its list names the
-tools that are allowed, never those that are not.
+tools that are allowed, never those that are not. Its commands get a read-only workspace
+and no network, also when they are allowlisted.
+
+**The model of `[auto]` can only spare a question.** It never sees tool output or the
+assistant's text, which could be written to persuade it. Anything but a clear "safe" asks
+the user, and `Need::Consent` never reaches it. The mode is read again after its answer.
+
+**A command nobody was asked about runs behind a `Guard`**, and what it creates among the
+protected names is settled with the user before the next call.
 
 # Sandbox
 

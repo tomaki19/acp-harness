@@ -38,6 +38,7 @@ generated:
 | `research` | parallel fan-out, handled by the agent | no |
 | `improve` | scored attempts in a scratch copy, handled by the agent; top level only | once to start, then per changed file |
 | `consult` | asks the advisor of a virtual model; added by the agent only when there is one | no |
+| `propose_plan` | shows the plan and changes the mode on approval; handled by the agent, only in plan mode | the user picks |
 
 `ToolOutcome::rejected` marks a refusal by the user, which is an error for the model
 but not a failure for stuck detection.
@@ -48,17 +49,34 @@ tools refuse to run through the registry so they cannot be called twice.
 # The approval gate
 
 ```rust
-async fn gate(&self, request: ApprovalRequest, trusted: bool) -> Option<String>
+async fn gate(&self, request: ApprovalRequest, need: Need) -> Option<ToolOutcome>
 ```
 
-Returns `Some(reason)` when denied. `needs_approval(policy, action, trusted)`
-decides; see [policy](/modules/policy.md#approval-policy). The `detail` JSON is
-shown to the user, so it must name the *real* target — which is why a resolved
-path is what gets checked, and why `verify_unchanged` runs after the wait.
+Returns the refusal, if it is one. `Need` says how much an action needs consent:
+`Nothing` (only under `always`), `Review` (new sites, MCP tools, commands with network:
+the model of `[auto]` may clear it in auto mode) or `Consent` (always the user).
+`needs_approval` decides first; see [policy](/modules/policy.md#approval-policy). The
+`detail` JSON is shown to the user, so it must name the *real* target — which is why a
+resolved path is what gets checked, and why `verify_unchanged` runs after the wait.
 
-The session's mode comes first: plan mode refuses a tool before the gate, and
-accept-edits skips the prompt for edits. See
+The session's mode comes before that: plan mode refuses a tool before the gate. See
 [session modes](/modules/policy.md#session-modes).
+
+# Unattended commands
+
+A command that auto or plan mode runs without a question gets a `Guard`
+(`src/tools/guard.rs`), built from a walk through the workspace:
+
+- Files that usually hold secrets are covered with `/dev/null`. `.git/config` is not,
+  since git needs it.
+- `.git/hooks`, `.git/config`, the same of submodules and bare repositories, and names
+  such as `.vscode`, `.github` and `.husky` are read-only. Repository folders are mounts
+  of their own, so that they cannot be renamed away.
+- A mount cannot protect what does not exist, so the walk is repeated afterwards. The
+  user is asked whether to keep what is new, and it is deleted if not. Something that was
+  there before and was replaced is reported and never deleted.
+
+`node_modules`, `target` and the other `SKIP_DIRS` are not searched.
 
 # `ToolOutcome::clamp`
 

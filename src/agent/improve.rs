@@ -28,7 +28,7 @@ use crate::config::{ApprovalPolicy, Config, ImproveConfig};
 use crate::llm::{Message, ToolDefinition};
 use crate::policy::{Action, Identity, Workspace, is_secret_path};
 use crate::tools::shell::{self, End};
-use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
+use crate::tools::{ApprovalRequest, Approver, Decision, Need, ToolOutcome, ToolRegistry};
 
 /// Attempts in a row without a better score that end the search.
 const PATIENCE: usize = 3;
@@ -505,8 +505,8 @@ pub async fn run(
         scope: args.to_string(),
         change: None,
     };
-    if let Some(reason) = registry.gate(request, false).await {
-        return ToolOutcome::rejected(reason);
+    if let Some(refusal) = registry.gate(request, Need::Consent).await {
+        return refusal;
     }
     match search(&task, registry, approver, cancel, sink, roles).await {
         Ok(found) => found.apply(&task, registry, call_id, cancel).await,
@@ -722,6 +722,8 @@ async fn score(
             command: &task.command,
             cwd: tree.root(),
             roots: tree.workspace.roots(),
+            read_only: false,
+            guard: None,
             readable: None,
             home_dirs: &config.console.home_dirs,
             timeout_secs: config.improve.attempt_timeout_secs.max(1),

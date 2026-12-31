@@ -1563,7 +1563,7 @@ fn plan_mode_only_reads_whatever_the_configuration_allows() {
     let session = session_id(&response);
     let modes = &response["result"]["modes"];
     assert_eq!(modes["currentModeId"], "default", "{response}");
-    assert_eq!(modes["availableModes"].as_array().unwrap().len(), 3);
+    assert_eq!(modes["availableModes"].as_array().unwrap().len(), 5);
 
     assert!(set_mode(&mut harness, &session, "yolo").get("error").is_some());
     assert!(set_mode(&mut harness, &session, "plan").get("result").is_some());
@@ -1571,8 +1571,8 @@ fn plan_mode_only_reads_whatever_the_configuration_allows() {
     assert!(!ws.path().join("a").exists() && !ws.path().join("b").exists());
     let first = &mock.bodies()[0];
     let names = tool_names(first);
-    assert!(names.contains(&"read_file"), "{names:?}");
-    assert!(!names.contains(&"write_file") && !names.contains(&"run_command"), "{names:?}");
+    assert!(names.contains(&"read_file") && names.contains(&"propose_plan"), "{names:?}");
+    assert!(!names.contains(&"write_file"), "{names:?}");
     assert!(system_prompt_of(&mock, 0).contains("## Plan mode"));
 
     // A resumed session is still planning.
@@ -1589,6 +1589,175 @@ fn plan_mode_only_reads_whatever_the_configuration_allows() {
     set_mode(&mut harness, &session, "default");
     harness.prompt(&session, "go");
     assert!(ws.path().join("a").exists());
+}
+
+/// The titles of the questions so far.
+fn asked(harness: &Harness) -> Vec<&str> {
+    let questions = harness.permissions.iter();
+    questions.map(|request| request["params"]["toolCall"]["title"].as_str().unwrap()).collect()
+}
+
+fn run(command: &str) -> StreamStep {
+    call("run_command", &serde_json::json!({ "command": command }).to_string())
+}
+
+#[test]
+fn an_approved_plan_is_carried_out_in_the_chosen_mode() {
+    let plan = || call("propose_plan", r##"{"plan": "# STEP-ONE"}"##);
+    let mock = MockOpenAi::start(
+        vec![
+            run("cat a; touch b"),
+            plan(),
+            call("write_file", r#"{"path": "c", "content": "x"}"#),
+            plan(),
+        ],
+        vec![],
+    );
+    let ws = workspace("propose");
+    write(ws.path(), "a", "CONTENT-A");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    set_mode(&mut harness, &session, "plan");
+    harness.allow_kind = "allow_always";
+    harness.prompt(&session, "x");
+
+    assert_eq!(asked(&harness), ["Carry out this plan?"], "nothing else is asked");
+    let question = &harness.permissions[0]["params"];
+    assert_eq!(question["toolCall"]["content"][0]["content"]["text"], "# STEP-ONE");
+    let ids: Vec<_> = question["options"].as_array().unwrap().iter().map(|o| o["optionId"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["default", "accept-edits", "auto", "keep-planning"]);
+    assert_eq!(shows(&harness, "current_mode_update"), 1);
+    assert_eq!(shows(&harness, r#""currentModeId":"accept-edits""#), 1);
+
+    let results = tool_results(&mock);
+    if bwrap_available() {
+        assert!(results[0].contains("CONTENT-A"), "{}", results[0]);
+    }
+    assert!(!ws.path().join("b").exists() && ws.path().join("c").exists());
+    // Outside plan mode there is nothing to propose.
+    assert!(results[3].contains("only available in plan mode"), "{}", results[3]);
+    let bodies = mock.bodies();
+    assert!(!tool_names(&bodies[2]).contains(&"propose_plan"));
+    assert!(tool_names(&bodies[2]).contains(&"write_file"));
+    assert!(!system_prompt_of(&mock, 2).contains("## Plan mode"));
+}
+
+#[test]
+fn a_rejected_plan_keeps_planning() {
+    let mock = MockOpenAi::start(vec![call("propose_plan", r#"{"plan": "p"}"#)], vec![]);
+    let ws = workspace("keep-planning");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    set_mode(&mut harness, &session, "plan");
+    harness.allow_kind = "reject_once";
+    harness.prompt(&session, "x");
+    assert_eq!(shows(&harness, "current_mode_update"), 0);
+    assert!(tool_results(&mock)[0].contains("did not approve the plan"));
+    assert!(system_prompt_of(&mock, 1).contains("## Plan mode"));
+}
+
+#[test]
+fn auto_mode_asks_only_about_what_is_hard_to_undo() {
+    if !bwrap_available() {
+        return;
+    }
+    let mock = MockOpenAi::start(
+        vec![
+            call("write_file", r#"{"path": "a", "content": "x"}"#),
+            call("edit_file", r#"{"path": "a", "old_string": "x", "new_string": "y"}"#),
+            run("cat a .e*; echo made > b"),
+            call("write_file", r#"{"path": ".vscode/tasks.json", "content": "{}"}"#),
+            run("rm -rf .."),
+            run("cat .env"),
+            call("remove_path", r#"{"path": "a"}"#),
+            // Appears while a command nobody was asked about runs.
+            run("python3 -c 'import os; os.mkdir(\".husky\")'"),
+        ],
+        vec![],
+    );
+    let ws = workspace("auto");
+    write(ws.path(), ".env", "TOP-SECRET");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config_for(&mock, 10, 0.65));
+    let session = harness.start_session(ws.path());
+    set_mode(&mut harness, &session, "auto");
+    harness.allow_kind = "reject_once";
+    harness.prompt(&session, "x");
+    let asked = asked(&harness);
+    assert_eq!(asked[..4], [
+        "Write .vscode/tasks.json (2 bytes)",
+        "Run: rm -rf ..",
+        "Run: cat .env",
+        "Delete a",
+    ]);
+    assert!(asked.len() == 5 && asked[4].starts_with("Keep .husky?"), "{asked:?}");
+    let results = tool_results(&mock);
+    assert!(results[2].contains('y') && !results[2].contains("TOP-SECRET"), "{}", results[2]);
+    assert!(ws.path().join("a").exists() && ws.path().join("b").exists());
+    assert!(!ws.path().join(".husky").exists() && !ws.path().join(".vscode").exists());
+    assert!(results[7].contains("deleted again"), "{}", results[7]);
+}
+
+#[test]
+fn a_session_can_start_in_a_mode_that_asks_nothing() {
+    let mock = MockOpenAi::start(
+        vec![
+            call("read_file", r#"{"path": "a"}"#),
+            call("write_file", r#"{"path": "a", "content": "x"}"#),
+            run("touch b"),
+            run("echo LISTED"),
+        ],
+        vec![],
+    );
+    let ws = workspace("dont-ask");
+    write(ws.path(), "a", "CONTENT-A");
+    let config = config_for(&mock, 10, 0.65)
+        .replace("[console]", "[console]\nallowlist = [\"echo\"]")
+        .replace("persist = true", "persist = true\nmode = \"dont-ask\"");
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let response = harness.open_session(ws.path(), serde_json::json!([]));
+    assert_eq!(response["result"]["modes"]["currentModeId"], "dont-ask", "{response}");
+    harness.prompt(&session_id(&response), "x");
+    assert_eq!(harness.permissions_answered, 0);
+    let results = tool_results(&mock);
+    assert!(results[0].contains("CONTENT-A"));
+    for refused in &results[1..3] {
+        assert!(refused.contains("this session does not ask"), "{refused}");
+    }
+    if bwrap_available() {
+        assert!(results[3].contains("LISTED"), "{}", results[3]);
+    }
+    assert_eq!(std::fs::read_to_string(ws.path().join("a")).unwrap(), "CONTENT-A");
+    assert!(!ws.path().join("b").exists());
+}
+
+/// The model of `[auto]` can spare a question, and only that.
+#[test]
+fn a_reviewer_clears_what_it_finds_safe() {
+    let ws = workspace("reviewer");
+    let script = ws.path().join("server.py");
+    std::fs::write(&script, MCP_SERVER).unwrap();
+    let use_it = || call("mcp__demo__where", r#"{"x": 1}"#);
+    let remove = call("remove_path", r#"{"path": "server.py"}"#);
+    let mock = MockOpenAi::start(vec![use_it(), use_it(), use_it(), remove], vec![]);
+    let small = answers(&["safe", "risky", "no idea"]);
+    let config = config_for(&mock, 10, 0.65)
+        + &format!(
+            "\n[auto]\nmodel = \"small/tiny\"\n[[backends]]\nname = \"small\"\nbase_url = \"{}\"\n",
+            small.base_url()
+        );
+    let mut harness = Harness::spawn(&mock, ws.path(), &config);
+    let servers =
+        serde_json::json!([{ "name": "demo", "command": "python3", "args": [script], "env": [] }]);
+    let session = session_id(&harness.open_session(ws.path(), servers));
+    set_mode(&mut harness, &session, "auto");
+    harness.prompt(&session, "WHERE-ARE-WE");
+    let used = "Use where of MCP server demo";
+    assert_eq!(asked(&harness), [used, used, "Delete server.py"]);
+    assert_eq!(small.request_count(), 3, "a deletion is not for the model to decide");
+    let seen = small.bodies()[2]["messages"].to_string();
+    assert!(seen.contains("WHERE-ARE-WE") && seen.contains(used), "{seen}");
+    // A tool result could be written to persuade it.
+    assert!(!seen.contains("cwd"), "{seen}");
 }
 
 #[test]

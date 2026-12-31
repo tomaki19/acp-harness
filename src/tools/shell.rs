@@ -19,6 +19,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolOutcome;
+use super::guard::Guard;
 use crate::agent::session::SessionStore;
 use crate::config::Config;
 
@@ -30,8 +31,11 @@ const ENV_KEEP: [&str; 4] = ["LANG", "LC_ALL", "TERM", "TMPDIR"];
 pub struct Run<'a> {
     pub command: &'a str,
     pub cwd: &'a Path,
-    /// Writable.
+    /// Writable, unless `read_only`.
     pub roots: &'a [PathBuf],
+    pub read_only: bool,
+    /// What is out of reach in them.
+    pub guard: Option<&'a Guard>,
     /// A folder to read besides them, if it exists.
     pub readable: Option<&'a Path>,
     /// Readable places in the home directory besides [`READABLE_IN_HOME`].
@@ -124,7 +128,18 @@ fn mount_plan(run: &Run<'_>) -> Vec<String> {
         }
     }
     let readable = run.readable.filter(|folder| folder.is_dir());
-    args.extend(home_and_root_mounts(home.as_deref(), &home_dirs, run.roots, readable));
+    let mut roots = RootMounts { roots: run.roots, flag: "--bind", covers: Vec::new() };
+    if run.read_only {
+        roots.flag = "--ro-bind";
+    }
+    if let Some(guard) = run.guard {
+        roots.covers = guard.mounts();
+        if run.read_only {
+            // Nothing is writable, so only the secrets are left to cover.
+            roots.covers = Guard { secrets: guard.secrets.clone(), ..Guard::default() }.mounts();
+        }
+    }
+    args.extend(home_and_root_mounts(home.as_deref(), &home_dirs, roots, readable));
 
     if !run.allow_network {
         // Unshare every namespace, including the network.
@@ -240,6 +255,14 @@ fn toolchain_homes(allow_network: bool) -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
+/// How the workspace is mounted.
+struct RootMounts<'a> {
+    roots: &'a [PathBuf],
+    flag: &'a str,
+    /// Mounts over parts of it.
+    covers: Vec<String>,
+}
+
 /// The home directory and the workspace roots, which are the only writable host
 /// content. The home is an empty folder with the toolchains in it, unless a
 /// root contains it; credentials are covered either way. Any other root comes
@@ -247,14 +270,15 @@ fn toolchain_homes(allow_network: bool) -> Vec<(&'static str, PathBuf)> {
 fn home_and_root_mounts(
     home: Option<&Path>,
     home_dirs: &[PathBuf],
-    roots: &[PathBuf],
+    workspace: RootMounts<'_>,
     readable: Option<&Path>,
 ) -> Vec<String> {
+    let RootMounts { roots, flag, covers } = workspace;
     let (around_home, other): (Vec<&PathBuf>, Vec<&PathBuf>) =
         roots.iter().partition(|root| home.is_some_and(|home| home.starts_with(root)));
 
     let mut args: Vec<String> =
-        around_home.iter().flat_map(|root| bind("--bind", root)).collect();
+        around_home.iter().flat_map(|root| bind(flag, root)).collect();
     let hidden_home = home.filter(|_| around_home.is_empty());
     let mut visible = Vec::new();
     if let Some(home) = hidden_home {
@@ -272,7 +296,8 @@ fn home_and_root_mounts(
     if let Some(home) = home {
         args.extend(credential_covers(home, hidden_home.map(|_| visible.as_slice())));
     }
-    args.extend(other.iter().flat_map(|root| bind("--bind", root)));
+    args.extend(other.iter().flat_map(|root| bind(flag, root)));
+    args.extend(covers);
     args.extend(readable.into_iter().flat_map(|folder| bind("--ro-bind", folder)));
     if let Some(home) = hidden_home {
         // Last, since the mounts above need their mount points. A file written
@@ -335,6 +360,8 @@ async fn bwrap_available() -> bool {
         command: "",
         cwd: &probe_dir,
         roots: std::slice::from_ref(&probe_dir),
+        read_only: false,
+        guard: None,
         readable: None,
         home_dirs: &[],
         timeout_secs: 0,
@@ -603,6 +630,8 @@ mod tests {
             command,
             cwd: root,
             roots: std::slice::from_ref(root),
+            read_only: false,
+            guard: None,
             readable: None,
             home_dirs: &[],
             timeout_secs: 20,
@@ -681,9 +710,36 @@ mod tests {
     /// Runs a script with `home` as the home directory.
     async fn run_with_home(home: &Path, home_dirs: &[PathBuf], root: &PathBuf, script: &str) -> String {
         let mut args = mount_plan(&plain("", root));
-        args.extend(home_and_root_mounts(Some(home), home_dirs, std::slice::from_ref(root), None));
+        let roots =
+            RootMounts { roots: std::slice::from_ref(root), flag: "--bind", covers: Vec::new() };
+        args.extend(home_and_root_mounts(Some(home), home_dirs, roots, None));
         let out = Command::new("bwrap").args(&args).args(["sh", "-c", script]).output().await.unwrap();
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    #[tokio::test]
+    async fn a_guarded_command_cannot_reach_secrets_or_hooks() {
+        let _guard = super::path_lock().lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        for (path, text) in [(".git/hooks/x", "HOOK"), (".env", "SECRET"), ("a", "A")] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let guard = Guard::of(std::slice::from_ref(&root));
+        let script = "cat .env a .git/hooks/x; echo; echo new > b; echo ok > .git/index; \
+                      echo bad > .git/hooks/x; mv .git away; rm -f .env; true";
+        let run = Run { guard: Some(&guard), ..plain(script, &root) };
+        let out = run_command(run, &CancellationToken::new()).await;
+        assert!(out.output.contains("\nAHOOK\n"), "{}", out.output);
+        let text = |path: &str| std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        assert_eq!((text(".env"), text(".git/hooks/x")), ("SECRET".into(), "HOOK".into()));
+        assert_eq!((text("b"), text(".git/index")), ("new\n".into(), "ok\n".into()));
+
+        let run = Run { read_only: true, guard: Some(&guard), ..plain("cat .env a; echo x > c", &root) };
+        let out = run_command(run, &CancellationToken::new()).await;
+        assert!(out.is_error && out.output.contains("---\nA"), "{}", out.output);
+        assert!(!root.join("c").exists());
     }
 
     #[tokio::test]

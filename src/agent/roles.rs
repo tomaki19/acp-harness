@@ -34,6 +34,7 @@ pub struct Roles {
 pub struct DecisionRoles {
     pub difficulty: ModelBinding,
     pub stuck: ModelBinding,
+    pub risk: ModelBinding,
     pub timeout: Duration,
     /// Sent as `reasoning_effort`, if set.
     pub reasoning_effort: Option<String>,
@@ -49,15 +50,24 @@ impl DecisionRoles {
         Some(Self {
             difficulty: of(&decisions.difficulty)?,
             stuck: of(&decisions.stuck)?,
+            risk: of(&None)?,
             timeout: Duration::from_secs(decisions.timeout_secs.max(1)),
             reasoning_effort: (!effort.is_empty()).then(|| effort.clone()),
         })
+    }
+
+    pub fn metered(mut self, meter: &UsageMeter) -> Self {
+        for binding in [&mut self.difficulty, &mut self.stuck, &mut self.risk] {
+            binding.client = binding.client.clone().metered(meter);
+        }
+        self
     }
 
     pub fn binding(&self, question: Question) -> &ModelBinding {
         match question {
             Question::Difficulty => &self.difficulty,
             Question::Stuck => &self.stuck,
+            Question::Risk => &self.risk,
         }
     }
 }
@@ -85,10 +95,8 @@ impl Roles {
 
     /// Counts the tokens of every role on `meter`.
     pub fn metered(mut self, meter: &UsageMeter) -> Self {
+        self.decisions = self.decisions.map(|decisions| decisions.metered(meter));
         let mut bindings = vec![&mut self.driver, &mut self.summariser, &mut self.subagent];
-        if let Some(decisions) = &mut self.decisions {
-            bindings.extend([&mut decisions.difficulty, &mut decisions.stuck]);
-        }
         bindings.extend(self.advisor.as_mut().map(|advisor| &mut advisor.binding));
         for binding in bindings {
             binding.client = binding.client.clone().metered(meter);

@@ -6,10 +6,11 @@
 
 pub mod browser;
 pub mod fs;
+mod guard;
 pub mod shell;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -17,14 +18,17 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::decide::Reviewer;
 use crate::agent::session::save_output;
 use crate::agent::skills::SkillCatalog;
 use crate::config::{ApprovalPolicy, Config};
 use crate::llm::ToolDefinition;
 use crate::mcp::McpTools;
 use crate::policy::{
-    Action, ModeCell, SessionMode, Workspace, command_allowlisted, is_secret_path, needs_approval,
+    Action, ModeCell, SessionMode, Workspace, command_allowlisted, discards_work, is_secret_path,
+    names_secret, needs_approval,
 };
+use guard::Guard;
 
 /// Result of a tool call, as fed back to the model.
 #[derive(Debug, Clone)]
@@ -139,6 +143,24 @@ pub enum Decision {
     Reject(String),
 }
 
+/// Whether an action needs the user's consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Only if the user wants to be asked about everything.
+    Nothing,
+    /// Yes, unless the decision model finds it harmless in auto mode.
+    Review,
+    Consent,
+}
+
+/// What the user says to a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAnswer {
+    /// Carry it out in this mode.
+    Start(SessionMode),
+    KeepPlanning,
+}
+
 /// Asks a human whether an action may proceed.
 ///
 /// Implemented over ACP (`session/request_permission`) for the editor path and
@@ -146,6 +168,28 @@ pub enum Decision {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, request: &ApprovalRequest) -> Decision;
+
+    /// Shows a plan and asks how to go on.
+    async fn approve_plan(&self, _plan: &str, _tool_call_id: &str) -> PlanAnswer {
+        PlanAnswer::KeepPlanning
+    }
+}
+
+/// Passes questions on, except in a mode without any. For a peer agent, whose
+/// questions do not go through [`ToolRegistry::gate`].
+pub struct ModeApprover {
+    pub user: Arc<dyn Approver>,
+    pub mode: ModeCell,
+}
+
+#[async_trait]
+impl Approver for ModeApprover {
+    async fn approve(&self, request: &ApprovalRequest) -> Decision {
+        match self.mode.get() {
+            SessionMode::DontAsk => Decision::Reject("this session does not ask".into()),
+            _ => self.user.approve(request).await,
+        }
+    }
 }
 
 /// Approves everything. Only for tests and for `--yolo`.
@@ -169,6 +213,8 @@ pub struct ToolRegistry {
     /// Tools of the session's MCP servers.
     mcp: Arc<McpTools>,
     mode: ModeCell,
+    /// Spares the user questions in auto mode, if one is configured.
+    reviewer: Mutex<Option<Arc<Reviewer>>>,
     /// Nesting level of the agent using this registry. 0 is the top level.
     depth: usize,
     /// Where output that is too long to show is saved.
@@ -217,6 +263,7 @@ impl ToolRegistry {
             skills,
             mcp: Arc::default(),
             mode: ModeCell::default(),
+            reviewer: Mutex::default(),
             depth,
             session_id,
         })
@@ -227,6 +274,14 @@ impl ToolRegistry {
         self.mcp = mcp;
         self.mode = mode;
         self
+    }
+
+    pub fn set_reviewer(&self, reviewer: Arc<Reviewer>) {
+        *self.reviewer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reviewer);
+    }
+
+    fn reviewer(&self) -> Option<Arc<Reviewer>> {
+        self.reviewer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// Adapts the size of results to the model's context window, in tokens.
@@ -269,10 +324,13 @@ impl ToolRegistry {
     /// Why the session's mode rules out a tool, if it does. A list of what is
     /// allowed, so that a new tool is refused until someone thought about it.
     pub fn refused_by_mode(&self, name: &str) -> Option<&'static str> {
-        const PLANNING: [&str; 9] = [
+        const PLANNING: [&str; 11] = [
             "read_file", "list_dir", "search_files", "fetch_url", "skill", "update_notes", "task",
-            "research", "consult",
+            "research", "consult", "run_command", PROPOSE_PLAN,
         ];
+        if name == PROPOSE_PLAN && self.mode() != SessionMode::Plan {
+            return Some("only available in plan mode");
+        }
         (self.mode() == SessionMode::Plan && !PLANNING.contains(&name))
             .then_some("not available in plan mode, which only reads. Describe the step in your plan instead")
     }
@@ -300,6 +358,7 @@ impl ToolRegistry {
             skills: self.skills.clone(),
             mcp: self.mcp.clone(),
             mode: self.mode.clone(),
+            reviewer: Mutex::new(self.reviewer()),
             depth: self.depth + 1,
             outputs: self.outputs.clone(),
             window: AtomicUsize::new(self.window.load(Ordering::Relaxed)),
@@ -510,6 +569,18 @@ impl ToolRegistry {
             tools.push(crate::agent::improve::definition(&self.config.improve));
         }
 
+        if self.depth == 0 {
+            tools.push(ToolDefinition::new(
+                PROPOSE_PLAN,
+                "Show the finished plan to the user, who approves it or keeps planning. Call it once, when nothing important is left to find out, instead of writing the plan as an answer.",
+                json!({
+                    "type": "object",
+                    "properties": { "plan": { "type": "string", "description": "The whole plan in Markdown: the steps, the files each one touches, and what is still open." } },
+                    "required": ["plan"]
+                }),
+            ));
+        }
+
         tools.extend(self.mcp.definitions());
         tools.retain(|tool| self.refused_by_mode(&tool.function.name).is_none());
         tools
@@ -529,10 +600,10 @@ impl ToolRegistry {
         if let Some(reason) = self.refused_by_mode(name) {
             return ToolOutcome::err(format!("{name} is {reason}."));
         }
-        if let Some((request, trusted)) = self.read_gate(name, args, tool_call_id)
-            && let Some(reason) = self.gate(request, trusted).await
+        if let Some((request, need)) = self.read_gate(name, args, tool_call_id)
+            && let Some(refusal) = self.gate(request, need).await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
 
         let outcome = match name {
@@ -551,7 +622,7 @@ impl ToolRegistry {
                 browser::fetch_url(&self.http, &self.config.browser, args, &gate, cancel).await
             }
             "skill" => self.skills.load(args).await,
-            "update_notes" | "task" | "delegate" | "research" | "improve" => {
+            "update_notes" | "task" | "delegate" | "research" | "improve" | PROPOSE_PLAN => {
                 ToolOutcome::err(format!("tool {name:?} must be handled by the agent loop"))
             }
             other if self.mcp.find(other).is_some() => {
@@ -569,14 +640,14 @@ impl ToolRegistry {
         }
     }
 
-    /// The question before a reader runs, and whether it can be skipped. A
+    /// The question before a reader runs, and whether it is needed. A
     /// fetch asks by itself, since it can be redirected.
     fn read_gate(
         &self,
         name: &str,
         args: &Value,
         tool_call_id: &str,
-    ) -> Option<(ApprovalRequest, bool)> {
+    ) -> Option<(ApprovalRequest, Need)> {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let (action, mut title, path) = match name {
             "read_file" => (Action::Read, format!("Read {}", text("path")?), text("path")),
@@ -610,25 +681,48 @@ impl ToolRegistry {
             scope: String::new(),
             change: None,
         };
-        Some((request, !secret))
+        Some((request, if secret { Need::Consent } else { Need::Nothing }))
     }
 
-    /// Applies the approval policy. Returns the rejection reason when denied.
-    pub(crate) async fn gate(&self, request: ApprovalRequest, allowlisted: bool) -> Option<String> {
+    /// Asks the user if the approval policy and the session's mode say so.
+    /// Returns the refusal, if it is one.
+    pub(crate) async fn gate(&self, request: ApprovalRequest, need: Need) -> Option<ToolOutcome> {
         let policy: ApprovalPolicy = self.config.console.approval;
-        if !needs_approval(policy, request.action, allowlisted) {
+        if !needs_approval(policy, request.action, need == Need::Nothing) {
             return None;
         }
-        if self.mode() == SessionMode::AcceptEdits
-            && request.action == Action::Write
-            && request.change.as_ref().is_some_and(|change| !self.is_hidden(&change.path))
-        {
+        let ordinary_write = request.action == Action::Write
+            && request.change.as_ref().is_some_and(|change| !self.is_hidden(&change.path));
+        let cleared = match self.mode() {
+            SessionMode::AcceptEdits => ordinary_write,
+            SessionMode::Auto => {
+                ordinary_write || need == Need::Nothing || need == Need::Review && self.reviewed(&request).await
+            }
+            SessionMode::Ask | SessionMode::Plan | SessionMode::DontAsk => false,
+        };
+        if cleared {
             return None;
+        }
+        if self.mode() == SessionMode::DontAsk {
+            return Some(ToolOutcome {
+                rejected: true,
+                ..ToolOutcome::err(
+                    "refused: this needs the user's approval, and this session does not ask. \
+                     Find a way without it, or say what is missing.",
+                )
+            });
         }
         match self.approver.approve(&request).await {
             Decision::Allow => None,
-            Decision::Reject(reason) => Some(reason),
+            Decision::Reject(reason) => Some(ToolOutcome::rejected(reason)),
         }
+    }
+
+    /// Whether the decision model finds an action harmless. The mode can change
+    /// while it thinks, and then the user decides.
+    async fn reviewed(&self, request: &ApprovalRequest) -> bool {
+        let Some(reviewer) = self.reviewer() else { return false };
+        reviewer.clears(&request.title, &request.detail).await && self.mode() == SessionMode::Auto
     }
 
     /// Whether a path has a part starting with a dot. Such files configure
@@ -648,7 +742,7 @@ impl ToolRegistry {
         cancel: &CancellationToken,
     ) -> ToolOutcome {
         let (server, tool) = self.mcp.find(name).unwrap_or_default();
-        if let Some(reason) = self
+        if let Some(refusal) = self
             .gate(
                 ApprovalRequest {
                     // What it does is unknown, so it counts as running something.
@@ -659,11 +753,11 @@ impl ToolRegistry {
                     scope: args.to_string(),
                     change: None,
                 },
-                false,
+                Need::Review,
             )
             .await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
         let timeout = std::time::Duration::from_secs(self.config.mcp.tool_timeout_secs.max(1));
         self.mcp.call(name, args, timeout, cancel).await
@@ -685,7 +779,7 @@ impl ToolRegistry {
             Err(e) => return ToolOutcome::err(e.to_string()),
         };
         let bytes = content.len();
-        if let Some(reason) = self
+        if let Some(refusal) = self
             .gate(
                 ApprovalRequest {
                     action: Action::Write,
@@ -704,11 +798,11 @@ impl ToolRegistry {
                         new_text: content.to_string(),
                     }),
                 },
-                false,
+                Need::Consent,
             )
             .await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -768,7 +862,7 @@ impl ToolRegistry {
         } else {
             original.replacen(old, new, 1)
         };
-        if let Some(reason) = self
+        if let Some(refusal) = self
             .gate(
                 ApprovalRequest {
                     action: Action::Write,
@@ -787,11 +881,11 @@ impl ToolRegistry {
                         new_text: updated.clone(),
                     }),
                 },
-                false,
+                Need::Consent,
             )
             .await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -842,7 +936,7 @@ impl ToolRegistry {
             Ok(identity) => identity,
             Err(e) => return ToolOutcome::err(e.to_string()),
         };
-        if let Some(reason) = self
+        if let Some(refusal) = self
             .gate(
                 ApprovalRequest {
                     action: Action::Delete,
@@ -852,11 +946,11 @@ impl ToolRegistry {
                     scope: String::new(),
                     change: None,
                 },
-                false,
+                Need::Consent,
             )
             .await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
         if let Err(e) = self.workspace.verify_unchanged(&resolved, before) {
             return ToolOutcome::err(e.to_string());
@@ -904,8 +998,20 @@ impl ToolRegistry {
             .unwrap_or(self.config.console.timeout_secs.unwrap_or(self.config.limits.command_timeout_secs))
             .clamp(1, 3600);
 
+        let mode = self.mode();
+        let planning = mode == SessionMode::Plan;
         let allowlisted = command_allowlisted(&self.config.console.allowlist, command);
-        if let Some(reason) = self
+        let consent = names_secret(command) || !planning && discards_work(command, &cwd);
+        let allow_network = self.config.console.allow_network && !planning;
+        // Runs without a question, because it can do little harm in the sandbox.
+        let unattended = matches!(mode, SessionMode::Plan | SessionMode::Auto)
+            && !(allowlisted || consent || allow_network);
+        let need = match () {
+            _ if allowlisted || unattended => Need::Nothing,
+            _ if consent => Need::Consent,
+            _ => Need::Review,
+        };
+        if let Some(refusal) = self
             .gate(
                 ApprovalRequest {
                     action: Action::Execute,
@@ -916,29 +1022,113 @@ impl ToolRegistry {
                     scope: cwd.display().to_string(),
                     change: None,
                 },
-                allowlisted,
+                need,
             )
             .await
         {
-            return ToolOutcome::rejected(reason);
+            return refusal;
         }
 
+        let roots = self.workspace.roots();
+        let guard = if unattended { Some(guard_of(roots).await) } else { None };
         let run = shell::Run {
             command,
             cwd: &cwd,
-            roots: self.workspace.roots(),
+            roots,
+            read_only: planning,
+            guard: guard.as_ref(),
             readable: self.outputs.as_deref(),
             home_dirs: &self.config.console.home_dirs,
             timeout_secs,
-            allow_network: self.config.console.allow_network,
+            allow_network,
             // More than is shown when the rest can be saved.
             capture_limit: match self.outputs {
                 Some(_) => SAVED_OUTPUT_BYTES.max(self.config.limits.max_tool_output_bytes),
                 None => self.config.limits.max_tool_output_bytes,
             },
         };
-        shell::run_command(run, cancel).await
+        let mut outcome = shell::run_command(run, cancel).await;
+        if planning && outcome.is_error {
+            outcome.output.push_str(
+                "\n[harness: in plan mode commands cannot change the workspace or use the network.]",
+            );
+        }
+        let Some(before) = guard else { return outcome };
+        if outcome.is_error {
+            let limits = before.explain(roots);
+            if !limits.is_empty() {
+                outcome.output.push_str(&format!("\n[harness: this ran without a question.{limits}]"));
+            }
+        }
+        if !planning {
+            self.settle(&before, command, tool_call_id, &mut outcome).await;
+        }
+        outcome
     }
+
+    /// Asks about files that configure other programs and appeared while an
+    /// unattended command ran. A mount cannot protect what does not exist yet.
+    async fn settle(
+        &self,
+        before: &Guard,
+        command: &str,
+        tool_call_id: &str,
+        outcome: &mut ToolOutcome,
+    ) {
+        let changed = before.changed(&guard_of(self.workspace.roots()).await);
+        if changed.is_empty() {
+            return;
+        }
+        let shown = |paths: &[PathBuf]| {
+            let shown = paths.iter().map(|path| {
+                let inside = self.workspace.roots().iter().find_map(|root| path.strip_prefix(root).ok());
+                inside.unwrap_or(path).display().to_string()
+            });
+            shown.collect::<Vec<_>>().join(", ")
+        };
+        let names = shown(&changed);
+        let request = ApprovalRequest {
+            action: Action::Write,
+            tool_call_id: tool_call_id.to_string(),
+            title: format!("Keep {names}? New since this ran, and deleted if you reject: {command}"),
+            detail: json!({ "command": command, "paths": names }),
+            scope: String::new(),
+            change: None,
+        };
+        let Some(refusal) = self.gate(request, Need::Consent).await else { return };
+        // What was there before is not the command's to delete.
+        let (replaced, new): (Vec<_>, Vec<_>) = changed.into_iter().partition(|path| before.had(path));
+        let mut left = replaced;
+        for path in new {
+            let gone = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&path).await,
+                Ok(_) => tokio::fs::remove_file(&path).await,
+                Err(error) => Err(error),
+            };
+            if gone.is_err() && path.symlink_metadata().is_ok() {
+                left.push(path);
+            }
+        }
+        outcome.is_error = true;
+        outcome.output.push_str(&format!(
+            "\n[harness: {names} configures other programs, and keeping it was {}. {}]",
+            refusal.output,
+            if left.is_empty() {
+                "It was deleted again.".to_string()
+            } else {
+                format!("Still changed, tell the user: {}.", shown(&left))
+            }
+        ));
+    }
+}
+
+/// The tool that ends planning.
+pub(crate) const PROPOSE_PLAN: &str = "propose_plan";
+
+async fn guard_of(roots: &[PathBuf]) -> Guard {
+    let roots = roots.to_vec();
+    // A walk through the workspace, which can be large.
+    tokio::task::spawn_blocking(move || Guard::of(&roots)).await.expect("the walk does not panic")
 }
 
 /// Kept of the start and of the end of a command's output when it is saved.
@@ -968,7 +1158,7 @@ impl browser::SiteGate for FetchGate<'_> {
             url.host_str().unwrap_or_default(),
             &config.browser.allowed_domains,
         );
-        self.registry.gate(request, allowed).await.map(ToolOutcome::rejected)
+        self.registry.gate(request, if allowed { Need::Nothing } else { Need::Review }).await
     }
 }
 

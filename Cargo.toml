@@ -1,6 +1,6 @@
 [package]
 name = "acp-harness"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A local, sandboxed AI agent harness speaking the Agent Client Protocol"
 license = "MIT"

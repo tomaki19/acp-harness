@@ -19,14 +19,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Limits, LlmConfig};
 use crate::llm::{CANCELLED, ChatRequest, LlmClient, LlmEvent, Message, TokenLimit, ToolCall, Usage, UsageMeter};
-use crate::tools::{Approver, Tail, ToolOutcome, ToolRegistry};
+use crate::policy::SessionMode;
+use crate::tools::{Approver, ModeApprover, PROPOSE_PLAN, PlanAnswer, Tail, ToolOutcome, ToolRegistry};
 
 use self::advise::{CONSULT, StuckDetector};
 use self::context::{Compaction, ConversationState, maybe_compact};
-use self::decide::Question;
+use self::decide::{Question, Reviewer};
 use self::instructions::ProjectInstructions;
 use self::models::ModelCatalog;
-use self::roles::Roles;
+use self::roles::{DecisionRoles, Roles};
 
 /// How many tokens the summariser may use when the configuration does not say.
 ///
@@ -72,6 +73,8 @@ pub trait EventSink: Send + Sync {
     fn context_used(&self, used: u64, size: u64);
     /// Emitted when the agent replaced its notes.
     fn notes_updated(&self, notes: &str);
+    /// The user approved a plan, and with it another mode.
+    fn mode_changed(&self, _mode: SessionMode) {}
 }
 
 /// Discards everything. Used for subagents and tests.
@@ -302,6 +305,7 @@ impl Agent {
         let mut roles = self.roles(model);
         roles.reasoning_effort = reasoning_effort.map(str::to_string);
         let roles = roles.metered(&meter);
+        self.set_reviewer(state, registry, &meter, cancel);
         let mut result = self.drive(state, registry, approver, sink, cancel, &roles).await;
         if let Ok(turn) = &mut result {
             turn.usage = meter.total();
@@ -316,6 +320,24 @@ impl Agent {
             }
         }
         result
+    }
+
+    /// Lets the model of `[auto]` judge the actions of this turn.
+    fn set_reviewer(
+        &self,
+        state: &ConversationState,
+        registry: &ToolRegistry,
+        meter: &UsageMeter,
+        cancel: &CancellationToken,
+    ) {
+        let Some(decisions) = self.config.auto.decisions() else { return };
+        match DecisionRoles::resolve(&self.config, &decisions) {
+            Some(roles) => {
+                let reviewer = Reviewer::new(roles.metered(meter), state, cancel.clone());
+                registry.set_reviewer(Arc::new(reviewer));
+            }
+            None => tracing::warn!(model = decisions.model, "unusable in [auto]; the user is asked"),
+        }
     }
 
     /// Loads the skill of a prompt such as `/review src`, as if the model had
@@ -800,7 +822,15 @@ impl Agent {
             "delegate" if registry.refused_by_mode("delegate").is_some() => {
                 ToolOutcome::err("delegate is not available in plan mode, which only reads.")
             }
-            "delegate" => self.delegate_to_peer(&args, registry, approver.clone(), cancel).await,
+            "delegate" => {
+                let approver = Arc::new(ModeApprover { user: approver, mode: registry.mode_cell() });
+                self.delegate_to_peer(&args, registry, approver, cancel).await
+            }
+            PROPOSE_PLAN
+                if registry.depth() == 0 && registry.refused_by_mode(PROPOSE_PLAN).is_none() =>
+            {
+                propose_plan(&args, &call.id, registry, approver, sink).await
+            }
             "research" => {
                 self.fan_out(&args, registry, approver.clone(), cancel, roles, instruction_dirs)
                     .await
@@ -1209,6 +1239,40 @@ fn parse_arguments(call: &ToolCall) -> Result<Value, ToolOutcome> {
     })
 }
 
+/// Has the user decide about the plan. The mode changes with the answer, and the
+/// turn goes on with the tools of the new one.
+async fn propose_plan(
+    args: &Value,
+    call_id: &str,
+    registry: &ToolRegistry,
+    approver: Arc<dyn Approver>,
+    sink: &dyn EventSink,
+) -> ToolOutcome {
+    let plan = args.get("plan").and_then(Value::as_str).unwrap_or_default().trim();
+    if plan.is_empty() {
+        return ToolOutcome::err("missing required argument: plan");
+    }
+    // Not every client shows what a question is about.
+    sink.text(&format!("{plan}\n"));
+    match approver.approve_plan(plan, call_id).await {
+        PlanAnswer::Start(mode) => {
+            // Unless the user picked another one in the meantime.
+            if registry.mode() == SessionMode::Plan {
+                registry.mode_cell().set(mode);
+                sink.mode_changed(mode);
+            }
+            ToolOutcome::ok("The user approved the plan. Plan mode is over: carry it out now.")
+        }
+        PlanAnswer::KeepPlanning => ToolOutcome {
+            rejected: true,
+            ..ToolOutcome::err(
+                "The user did not approve the plan and stays in plan mode. End your turn with one \
+                 short question about what to change.",
+            )
+        },
+    }
+}
+
 fn update_notes(call: &ToolCall, state: &mut ConversationState, sink: &dyn EventSink) -> ToolOutcome {
     let args = match parse_arguments(call) {
         Ok(args) => args,
@@ -1301,7 +1365,7 @@ fn describe_call(call: &ToolCall) -> ToolCallView {
         "run_command" => ToolCategory::Execute,
         "search_files" => ToolCategory::Search,
         "fetch_url" => ToolCategory::Fetch,
-        "update_notes" | CONSULT => ToolCategory::Think,
+        "update_notes" | CONSULT | PROPOSE_PLAN => ToolCategory::Think,
         _ => ToolCategory::Other,
     };
 
@@ -1328,6 +1392,7 @@ fn describe_call(call: &ToolCall) -> ToolCallView {
             raw_input.get("name").and_then(Value::as_str).unwrap_or_default()
         ),
         "task" => "Delegate subtask".to_string(),
+        PROPOSE_PLAN => "Propose the plan".to_string(),
         "improve" => format!(
             "Improve: {}",
             raw_input.get("goal").and_then(Value::as_str).unwrap_or_default()

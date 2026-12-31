@@ -138,7 +138,7 @@ async fn check_decisions(config: &Config, ids: &[String]) -> ExitCode {
         // The first request may have to load the model, so it is not scored.
         let patient = DecisionRoles { timeout: Duration::from_secs(120), ..roles.clone() };
         let _ = decide::ask(&patient, Question::Difficulty, "Hello", &CancellationToken::new()).await;
-        for question in [Question::Difficulty, Question::Stuck] {
+        for question in [Question::Difficulty, Question::Stuck, Question::Risk] {
             match decide::measure(&roles, question).await {
                 Ok(score) => println!(
                     "{id}: {}: {}/{} correct, {} unusable, median {:.1}s, slowest {:.1}s",
@@ -403,6 +403,19 @@ max_redirects = 5
 # Keep transcripts on disk so a client can session/load them later.
 persist = true
 # store_dir = "/custom/path"
+# The mode new sessions start in. The client can change it at any time.
+# default | accept-edits | plan | auto | dont-ask
+mode = "default"
+
+[auto]
+# In auto mode, a small model that may allow a new site, an MCP tool or a
+# command with network access without asking you. If it is not sure, you are
+# asked. It reads your messages and the action. Unset, you are always asked.
+# Measure a model first, with --check-decisions.
+# model = "default/your-small-model"
+timeout_secs = 10
+# Sent as `reasoning_effort`. Set "" if the endpoint refuses the field.
+reasoning_effort = "none"
 
 [delegate]
 # How long a peer agent may take before it is killed.

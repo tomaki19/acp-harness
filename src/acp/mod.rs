@@ -17,7 +17,7 @@ use agent_client_protocol::JsonRpcRequest;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
-    CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Diff,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, CurrentModeUpdate, Diff,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     McpCapabilities, McpServer, MessageId,
     NewSessionRequest, NewSessionResponse, PermissionOption,
@@ -46,7 +46,7 @@ use crate::config::Config;
 use crate::mcp::McpTools;
 use crate::policy::{Action, ModeCell, SessionMode, Workspace};
 use crate::llm::Usage;
-use crate::tools::{ApprovalRequest, Approver, Decision, ToolOutcome, ToolRegistry};
+use crate::tools::{ApprovalRequest, Approver, Decision, PlanAnswer, ToolOutcome, ToolRegistry};
 
 /// One ACP session.
 struct Session {
@@ -86,7 +86,8 @@ impl Session {
         model: String,
         mcp_servers: Vec<McpServer>,
     ) -> Self {
-        let mode = state.mode.as_deref().and_then(SessionMode::from_id).unwrap_or_default();
+        let mode = state.mode.as_deref().and_then(SessionMode::from_id);
+        let mode = mode.unwrap_or(server.config.session.mode);
         Self {
             id,
             mcp: connect_mcp(server, mcp_servers, &workspace),
@@ -135,7 +136,12 @@ fn mode_state(current: SessionMode) -> SessionModeState {
             SessionMode::AcceptEdits => {
                 ("Accept edits", "Writes files without asking, except hidden ones; asks for the rest")
             }
-            SessionMode::Plan => ("Plan", "Only reads, and answers with a plan"),
+            SessionMode::Plan => ("Plan", "Changes nothing, and proposes a plan for you to approve"),
+            SessionMode::Auto => (
+                "Auto",
+                "Edits and runs sandboxed commands without asking; asks before deleting, secrets, and new sites",
+            ),
+            SessionMode::DontAsk => ("Don't ask", "Refuses whatever would need a question"),
         };
         agent_client_protocol::v1::schema::SessionMode::new(mode.id(), name)
             .description(description.to_string())
@@ -288,6 +294,10 @@ impl EventSink for AcpSink {
     fn notes_updated(&self, notes: &str) {
         self.reasoning(&format!("[notes updated: {} bytes]", notes.len()));
     }
+
+    fn mode_changed(&self, mode: SessionMode) {
+        self.send(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode.id())));
+    }
 }
 
 fn to_tool_kind(category: ToolCategory) -> ToolKind {
@@ -360,67 +370,93 @@ impl Approver for AcpApprover {
             }
             _ => "Allow for this session".to_string(),
         };
-        let options = vec![
-            PermissionOption::new(
-                PermissionOptionId::new("allow_once"),
-                "Allow once",
-                PermissionOptionKind::AllowOnce,
-            ),
-            PermissionOption::new(
-                PermissionOptionId::new("allow_always"),
-                for_session,
-                PermissionOptionKind::AllowAlways,
-            ),
-            PermissionOption::new(
-                PermissionOptionId::new("reject_once"),
-                "Reject",
-                PermissionOptionKind::RejectOnce,
-            ),
+        let options = [
+            ("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
+            ("allow_always", for_session.as_str(), PermissionOptionKind::AllowAlways),
+            ("reject_once", "Reject", PermissionOptionKind::RejectOnce),
         ];
+        match self.ask(tool_call, &options).await {
+            Ok(choice) => match choice.as_str() {
+                "allow_once" => Decision::Allow,
+                "allow_always" => {
+                    if let Ok(mut allowed) = self.always_allowed.lock() {
+                        allowed.insert(signature);
+                    }
+                    Decision::Allow
+                }
+                other => Decision::Reject(format!("denied ({other})")),
+            },
+            Err(reason) => Decision::Reject(reason),
+        }
+    }
 
+    async fn approve_plan(&self, plan: &str, tool_call_id: &str) -> PlanAnswer {
+        const KEEP: &str = "keep-planning";
+        let content = agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
+            TextContent::new(plan),
+        ));
+        let fields = ToolCallUpdateFields::new()
+            .title("Carry out this plan?")
+            .kind(ToolKind::SwitchMode)
+            .content(vec![ToolCallContent::Content(content)]);
+        let tool_call = ToolCallUpdate::new(ToolCallId::new(tool_call_id), fields);
+        let options = [
+            (SessionMode::Ask.id(), "Yes, and ask before each change", PermissionOptionKind::AllowOnce),
+            (SessionMode::AcceptEdits.id(), "Yes, and accept edits", PermissionOptionKind::AllowAlways),
+            (SessionMode::Auto.id(), "Yes, in auto mode", PermissionOptionKind::AllowAlways),
+            (KEEP, "No, keep planning", PermissionOptionKind::RejectOnce),
+        ];
+        let _turn = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return PlanAnswer::KeepPlanning,
+            turn = self.asking.lock() => turn,
+        };
+        match self.ask(tool_call, &options).await {
+            Ok(choice) => {
+                SessionMode::from_id(&choice).map_or(PlanAnswer::KeepPlanning, PlanAnswer::Start)
+            }
+            Err(_) => PlanAnswer::KeepPlanning,
+        }
+    }
+}
+
+impl AcpApprover {
+    /// Sends a question and returns the id of the chosen option.
+    async fn ask(
+        &self,
+        tool_call: ToolCallUpdate,
+        options: &[(&'static str, &str, PermissionOptionKind)],
+    ) -> Result<String, String> {
+        let options = options.iter().map(|(id, name, kind)| {
+            PermissionOption::new(PermissionOptionId::new(*id), name.to_string(), *kind)
+        });
         let response = self
             .connection
             .send_request(RequestPermissionRequest::new(
                 self.session_id.clone(),
                 tool_call,
-                options,
+                options.collect::<Vec<_>>(),
             ))
             .block_task();
-
         let response = match tokio::time::timeout(self.timeout, response).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 // No client answer means no consent.
                 tracing::warn!(%error, "permission request failed");
-                return Decision::Reject(format!("permission request failed: {error}"));
+                return Err(format!("permission request failed: {error}"));
             }
             Err(_) => {
-                tracing::warn!(
-                    timeout_secs = self.timeout.as_secs(),
-                    "permission request timed out"
-                );
-                return Decision::Reject(format!(
-                    "no answer within {}s; refusing",
-                    self.timeout.as_secs()
-                ));
+                let secs = self.timeout.as_secs();
+                tracing::warn!(timeout_secs = secs, "permission request timed out");
+                return Err(format!("no answer within {secs}s; refusing"));
             }
         };
-
         match response.outcome {
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. }) => {
-                match option_id.0.as_ref() {
-                    "allow_once" => Decision::Allow,
-                    "allow_always" => {
-                        if let Ok(mut allowed) = self.always_allowed.lock() {
-                            allowed.insert(signature);
-                        }
-                        Decision::Allow
-                    }
-                    other => Decision::Reject(format!("denied ({other})")),
-                }
+                Ok(option_id.0.to_string())
             }
-            RequestPermissionOutcome::Cancelled => Decision::Reject("cancelled".into()),
-            _ => Decision::Reject("unrecognized permission outcome".into()),
+            RequestPermissionOutcome::Cancelled => Err("cancelled".into()),
+            _ => Err("unrecognized permission outcome".into()),
         }
     }
 }

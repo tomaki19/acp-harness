@@ -94,9 +94,17 @@ pub fn system_prompt(parts: PromptParts<'_>) -> String {
     if mode == SessionMode::Plan {
         prompt.push_str(
             "\n## Plan mode\n\
-             The user wants a plan before any change. You can only read. Investigate, then answer \
-             with the plan: the steps, the files each one touches, and what is still open. Do not \
-             claim that anything was changed. The user leaves plan mode to have it carried out.\n",
+             The user wants a plan before any change. You can only read. Commands run with the \
+             workspace read-only and without network. Investigate, then call propose_plan with \
+             the plan: the steps, the files each one touches, and what is still open. Do not \
+             claim that anything was changed. A question that needs no change is just answered.\n",
+        );
+    }
+    if mode == SessionMode::DontAsk {
+        prompt.push_str(
+            "\n## Nobody to ask\n\
+             This session refuses whatever would need the user's approval, and nobody answers \
+             questions. Do what is possible without, and report what was refused.\n",
         );
     }
 

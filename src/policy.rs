@@ -8,6 +8,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::config::ApprovalPolicy;
 
@@ -367,25 +368,36 @@ pub enum Action {
 }
 
 /// How much a session may do without asking, as chosen in the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SessionMode {
     /// As `console.approval` says.
     #[default]
+    #[serde(rename = "default")]
     Ask,
     /// Files are written without asking. Everything else as in `Ask`.
     AcceptEdits,
-    /// Nothing is changed or run, whatever `console.approval` says.
+    /// Nothing is changed, whatever `console.approval` says. Commands see the
+    /// workspace read-only.
     Plan,
+    /// Files are written and confined commands run without asking. What the
+    /// sandbox does not contain, or cannot be undone, still asks.
+    Auto,
+    /// What would ask is refused.
+    DontAsk,
 }
 
 impl SessionMode {
-    pub const ALL: [Self; 3] = [Self::Ask, Self::AcceptEdits, Self::Plan];
+    pub const ALL: [Self; 5] =
+        [Self::Ask, Self::AcceptEdits, Self::Plan, Self::Auto, Self::DontAsk];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Ask => "default",
             Self::AcceptEdits => "accept-edits",
             Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::DontAsk => "dont-ask",
         }
     }
 
@@ -466,6 +478,80 @@ pub fn is_secret_path(path: &Path) -> bool {
         || name.ends_with(".env")
 }
 
+/// The words of a shell command, one list for each command in it as far as the
+/// text shows. Quotes are dropped, so that the script of `sh -c` counts too.
+fn shell_words(command: &str) -> Vec<Vec<String>> {
+    let plain = command.replace(['"', '\'', '\\'], " ");
+    plain
+        .split([';', '&', '|', '\n', '(', ')', '`', '{', '}'])
+        .map(|part| part.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+/// Whether a command names a file that usually holds secrets.
+pub fn names_secret(command: &str) -> bool {
+    let mut words = command.split(|c: char| c.is_whitespace() || "\"'`=:,;|&<>(){}".contains(c));
+    words.any(|word| is_secret_path(Path::new(word)))
+}
+
+/// Whether a command deletes files or throws away uncommitted work, as far as
+/// its text shows. A script can do the same unnoticed.
+pub fn discards_work(command: &str, cwd: &Path) -> bool {
+    const DELETES: [&str; 5] = ["rm", "unlink", "shred", "truncate", "-delete"];
+    shell_words(command).iter().any(|words| {
+        let name = |word: &String| word.rsplit('/').next().unwrap_or(word).to_string();
+        if words.iter().any(|word| DELETES.contains(&&*name(word))) {
+            return true;
+        }
+        words.iter().position(|word| name(word) == "git").is_some_and(|at| {
+            let mut rest = words[at + 1..].iter().map(String::as_str);
+            let mut verb = None;
+            while let Some(word) = rest.next() {
+                match word {
+                    // These take a value.
+                    "-C" | "-c" | "--git-dir" | "--work-tree" => drop(rest.next()),
+                    _ if word.starts_with('-') => {}
+                    _ => {
+                        verb = Some(word);
+                        break;
+                    }
+                }
+            }
+            verb.is_some_and(|verb| git_discards(verb, &rest.collect::<Vec<_>>(), cwd))
+        })
+    })
+}
+
+fn git_discards(verb: &str, args: &[&str], cwd: &Path) -> bool {
+    let has = |wanted: &[&str]| args.iter().any(|arg| wanted.contains(arg));
+    // `-fd` holds `-f`.
+    let short = |letter: char| {
+        args.iter().any(|arg| {
+            arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(letter)
+        })
+    };
+    match verb {
+        "reset" => has(&["--hard", "--merge", "--keep"]),
+        "restore" => !has(&["--staged", "-S"]) || has(&["--worktree", "-W"]),
+        "clean" => !short('n') && !has(&["--dry-run"]),
+        "stash" => has(&["drop", "clear"]),
+        "switch" => short('f') || short('C') || has(&["--force", "--discard-changes"]),
+        "branch" => short('D') || short('M') || has(&["--force", "--delete"]) || short('d') || short('f'),
+        "checkout" => {
+            let names: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+            // Naming a file, not a branch, puts back its old content.
+            let file = names.iter().any(|name| cwd.join(name).exists());
+            let creates = short('b') || has(&["--orphan"]);
+            short('f') || short('B') || has(&["--force", "--"]) || file || names.len() > 1 && !creates
+        }
+        "worktree" => has(&["remove", "prune"]),
+        "reflog" => has(&["expire", "delete"]),
+        "gc" => args.iter().any(|arg| arg.starts_with("--prune")),
+        "update-ref" | "filter-branch" | "filter-repo" => true,
+        _ => false,
+    }
+}
+
 /// Shell metacharacters that make a command line impossible to reason about
 /// by prefix. Any of these disqualifies a command from the allowlist.
 const SHELL_METACHARACTERS: [char; 17] = [
@@ -526,6 +612,46 @@ mod tests {
         let (dir, ws) = ws();
         let got = ws.resolve("sub/a.txt").unwrap();
         assert_eq!(got, dir.path().canonicalize().unwrap().join("sub/a.txt"));
+    }
+
+    #[test]
+    fn commands_that_throw_work_away_are_recognised() {
+        let (dir, _) = ws();
+        for command in [
+            "rm -rf src", "cd src && /bin/rm a", "find . -name '*.o' -delete", "sh -c 'rm a'",
+            "ls | xargs rm", "echo $(rm a)", "git rm a", "git reset --hard", "git -C sub reset --hard HEAD~1",
+            "git checkout -- .", "git checkout sub/a.txt", "git checkout HEAD a", "git checkout -f main",
+            "git restore a", "git restore -SW a", "git clean -fd", "git stash drop", "git branch -D x",
+            "git switch --discard-changes main", "make && git -c a.b=c stash clear",
+        ] {
+            assert!(discards_work(command, dir.path()), "{command}");
+        }
+        for command in [
+            "cargo test", "git status", "git reset HEAD a", "git restore --staged a", "git clean -nd",
+            "git checkout main", "git checkout -b new", "git checkout -b new main", "git switch main",
+            "git commit -am done", "git stash", "git stash pop", "git branch new", "git log -- a",
+            "docker run --rm x", "npm run format", "git push origin main",
+        ] {
+            assert!(!discards_work(command, dir.path()), "{command}");
+        }
+    }
+
+    #[test]
+    fn commands_that_name_a_secret_are_recognised() {
+        for command in ["cat .env", "cat <app/.env", "node --env-file=.env x", "sh -c 'cat id_rsa'"] {
+            assert!(names_secret(command), "{command}");
+        }
+        for command in ["cat .env.example", "cargo test", "grep -r KEY ."] {
+            assert!(!names_secret(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn modes_have_the_same_name_everywhere() {
+        for mode in SessionMode::ALL {
+            assert_eq!(SessionMode::from_id(mode.id()), Some(mode));
+            assert_eq!(serde_json::to_value(mode).unwrap(), mode.id());
+        }
     }
 
     #[test]

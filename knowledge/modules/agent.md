@@ -247,6 +247,20 @@ to date when messages are dropped and when a session is loaded. Until then the c
 itself is in the history. A change of the prompt would cost the cache of all that
 follows: measured with GLM 5.3, 896 instead of 5248 cached tokens.
 
+## `propose_plan` — the end of plan mode
+
+Only in plan mode, and only for the main agent. The plan goes out as text, since not
+every client shows what a question is about, and `Approver::approve_plan` asks. On
+approval the mode changes and the same turn carries the plan out with the tools of the
+new mode.
+
+## `Reviewer` — the model of `[auto]`
+
+`run_turn` hands the registry a `Reviewer` (`src/agent/decide.rs`) with the user's
+messages, and subagents share it. It asks `Question::Risk` for one action at a time, with
+the last five messages. An action over 8000 bytes, or three failures in a row, go to the
+user. Compaction can remove an older "do not push" from what it sees.
+
 ## `task` — orchestrator and workers
 
 Spawns a subagent via `registry.for_subagent()` (depth + 1) with its own empty

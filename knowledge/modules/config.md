@@ -125,7 +125,16 @@ line says so. `extra_headers` of `[llm]` still go to every backend.
 | Key | Default | Why |
 |---|---|---|
 | `persist` | `true` | The continual-harness shape; also gates the `load_session` capability |
+| `mode` | `"default"` | The mode of a new session. Only the user's configuration sets it, never the project |
 | `store_dir` | `$XDG_STATE_HOME/acp-harness/sessions` | Transcripts survive process exit |
+
+# `auto`
+
+| Field | Default | Why |
+|---|---|---|
+| `model` | none | `backend/model` that may clear a question in auto mode. Off until measured with `--check-decisions` |
+| `timeout_secs` | 10 | Then the user is asked |
+| `reasoning_effort` | `"none"` | As in the decisions of a virtual model |
 
 # `delegate`
 

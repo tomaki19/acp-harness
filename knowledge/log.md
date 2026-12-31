@@ -2,6 +2,12 @@
 
 ## 2026-12-31
 
+* **Update**: Version 0.2.1: auto and don't-ask modes, plan approval, a guard for commands
+  that run unasked, and an optional model for auto mode. See
+  [policy](/modules/policy.md#session-modes), [tools](/modules/tools.md#unattended-commands),
+  [agent](/modules/agent.md), [acp](/modules/acp.md), [config](/modules/config.md),
+  [invariants](/invariants.md#session-modes) and
+  [open questions](/operations/open-questions.md).
 * **Update**: Version 0.2.0, after a review for safety, efficiency and the agent shapes.
   Consent and the sandbox's home directory in [policy](/modules/policy.md),
   [tools](/modules/tools.md) and [invariants](/invariants.md); compaction, prompt cache,

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::policy::SessionMode;
+
 /// Root configuration for the harness.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +23,7 @@ pub struct Config {
     #[serde(default)]
     pub virtual_models: Vec<VirtualModelConfig>,
     pub session: SessionConfig,
+    pub auto: AutoConfig,
     pub delegate: DelegateConfig,
     pub research: ResearchConfig,
     pub improve: ImproveConfig,
@@ -372,11 +375,45 @@ pub struct SessionConfig {
     /// Where transcripts live. Defaults to
     /// `$XDG_STATE_HOME/acp-harness/sessions`.
     pub store_dir: Option<PathBuf>,
+    /// The mode of a new session.
+    pub mode: SessionMode,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { persist: true, store_dir: None }
+        Self { persist: true, store_dir: None, mode: SessionMode::default() }
+    }
+}
+
+/// Auto mode. See [`SessionMode::Auto`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoConfig {
+    /// A `backend/model` that may clear an action without asking the user.
+    pub model: Option<String>,
+    /// Without an answer in time, the user is asked.
+    pub timeout_secs: u64,
+    /// As in [`DecisionsConfig`].
+    pub reasoning_effort: String,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            timeout_secs: default_decision_timeout(),
+            reasoning_effort: default_decision_effort(),
+        }
+    }
+}
+
+impl AutoConfig {
+    pub fn decisions(&self) -> Option<DecisionsConfig> {
+        Some(DecisionsConfig {
+            timeout_secs: self.timeout_secs,
+            reasoning_effort: self.reasoning_effort.clone(),
+            ..DecisionsConfig::for_model(self.model.as_ref()?)
+        })
     }
 }
 

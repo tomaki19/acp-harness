@@ -107,12 +107,20 @@ running turn.
 |---|---|
 | `Ask` (`default`) | `console.approval` decides |
 | `AcceptEdits` | `gate` skips the prompt for `write_file` and `edit_file` |
-| `Plan` | `refused_by_mode` refuses everything not on its list of reading tools, and leaves it out of the definitions |
+| `Plan` | `refused_by_mode` refuses everything not on its list of reading tools, and leaves it out of the definitions. Commands run with the workspace read-only and offline. `propose_plan` ends it |
+| `Auto` | As `AcceptEdits`; sandboxed commands run unasked behind a [guard](/modules/tools.md#unattended-commands); `Need::Review` may be cleared by the model of `[auto]` |
+| `DontAsk` | `gate` refuses instead of asking, also for a peer agent (`ModeApprover`) |
 
 - `AcceptEdits` still asks for a path with a part starting with a dot. Such files
   configure programs outside the sandbox: `.git/hooks` runs at the next commit.
 - `Plan` holds even under `approval = "never"`. It is a list of what is allowed, so a
   new tool is refused until someone thought about it.
+- `Auto` always asks for a command that `names_secret` or `discards_work` recognises:
+  `rm`, `git reset --hard`, `git push` and the like. Both read only the text of the
+  command. They are there to ask in time, not to contain it; that is the sandbox's job.
+- Modelled on [Claude Code's modes](https://code.claude.com/docs/en/permission-modes),
+  with two deliberate differences: `Auto` asks where Claude Code blocks, and there is
+  no mode that skips every check (`approval = "never"` exists for tests).
 
 # Command allowlist
 
