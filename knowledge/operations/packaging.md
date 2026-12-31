@@ -23,7 +23,7 @@ dist/acp-harness-v<version>-<target>.tar.gz.sha256
 
 `<target>` is the host triple of the machine that built it, so a package built
 on this machine is named
-`acp-harness-v0.2.0-x86_64-unknown-linux-gnu.tar.gz`. The binary is built for
+`acp-harness-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`. The binary is built for
 the building platform only — there is no cross-compilation; build on the target
 platform, on the same libc family.
 
@@ -46,8 +46,8 @@ drift from what the shipped version writes. Do not maintain a separate copy.
 # What `install.sh` does
 
 ```sh
-tar -xzf acp-harness-v0.2.0-*.tar.gz
-cd acp-harness-v0.2.0-*/
+tar -xzf acp-harness-vX.Y.Z-*.tar.gz
+cd acp-harness-vX.Y.Z-*/
 ./install.sh                  # installs to ~/.local
 ./install.sh --prefix /opt/x  # or anywhere else
 ```
@@ -95,9 +95,9 @@ step has not yet run on a real runner.
 So the release checklist reduces to:
 
 1. Confirm the version in `Cargo.toml` is what you want to ship — the package
-   name comes from it, and the tag should match it (`v0.2.0` for version
-   `0.2.0`).
-2. Push a `v*` tag: `git tag v0.2.0 && git push origin v0.2.0`.
+   name comes from it, and the tag should match it (`vX.Y.Z` for version
+   `X.Y.Z`).
+2. Push a `v*` tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. The release appears with the tarball and its checksum as assets.
 
 The workflow reuses `scripts/package.sh` rather than duplicating its staging

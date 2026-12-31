@@ -13,11 +13,10 @@ generated:
 | Fact | Value |
 |---|---|
 | Branch | `main` |
-| Version | 0.2.1 |
 | Latest feature | Auto and don't-ask modes, plans that are approved and carried out, an optional model for auto mode |
-| 0.2.0 | Consent for fetches and secrets, a hidden home directory, saved tool output, parallel subagents, and scored search (`improve`) |
-| Before that | MCP servers from the client, session modes, slash commands (`af0ecc1`) |
-| Then | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
+| Before that | Consent for fetches and secrets, a hidden home directory, saved tool output, parallel subagents, and scored search (`improve`) |
+| Earlier still | MCP servers from the client, session modes, slash commands (`af0ecc1`) |
+| Then | Virtual models, `010ff86` to the commit that documents them. Review and takeover are only outlined, in [open questions](/operations/open-questions.md) |
 | Earlier | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
 | Tests | 193 unit and main + 59 integration, 0 failing |
 | Clippy | one known warning (complex `Pin` type) |
@@ -66,7 +65,7 @@ The harness is installed for the user and configured in two profiles:
 
 | What | Where |
 |---|---|
-| Binary | `~/.local/bin/acp-harness` (v0.2.0, on `PATH`), from the release build |
+| Binary | `~/.local/bin/acp-harness` (on `PATH`), from the release build |
 | Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
 | Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
 

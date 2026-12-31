@@ -67,6 +67,15 @@ convention (or a small shared file) would let them divide labour better.
 remains open — a weak branch still counts as much as a strong one, and
 near-duplicates with different wording are not caught.
 
+**Virtual models have no review and no takeover.** Both were outlined, to be detailed once
+the current stage has been used:
+
+- *Review*: after a turn that changed something, a decision model answers `skip`, `local`
+  or `unsure`, and `unsure` asks the advisor. Findings go back to the driver, at most twice.
+- *Takeover*: if the driver is still stuck after advice, the remote model drives the rest
+  of the turn, up to an iteration limit. Off unless configured, because it sends the whole
+  conversation. Reasoning text is removed if the remote endpoint does not accept it.
+
 **Delegation is off by default with no discovery.** `delegate.peers` is an explicit
 list. There is no way for the harness to find ACP agents already running on the
 machine.
