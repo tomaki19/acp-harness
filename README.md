@@ -246,6 +246,10 @@ advisor is asked when
 - a decision model judges a new request to be hard, or, after every ten steps,
   judges the work to be stuck.
 
+If the driver is still judged to be stuck after that and has edited nothing with the file
+tools since, or no advice is left, the harness does not ask again. It tells the driver to
+make the first edit, give its answer, or ask you for what is missing.
+
 **Cost.** At most 3 calls per turn and 20 per session
 (`max_calls_per_turn`, `max_calls_per_session`); the session's count survives a
 restart. Subagents cannot ask. Every call is shown as a tool call with the
@@ -253,7 +257,7 @@ model, the reason, and the tokens used.
 
 **What is sent.** The advisor gets no tools and not the conversation, but a brief
 of at most 6000 estimated tokens (`max_context_tokens`): the question, your
-request, the notes, and the latest steps. That can include file contents and
+request, the notes, the latest steps, and which tools the agent has. That can include file contents and
 command output, and no permission is asked for it, so configure an advisor only
 where your code may go to that endpoint.
 

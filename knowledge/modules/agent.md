@@ -99,7 +99,17 @@ call with the *same result* three times. A successful file change forgets succes
 results, so tests that pass again after each edit do not count; the same error does.
 A refusal by the user is not a failure.
 `decide::needs_help` asks for the difficulty once per prompt, and for progress
-after every tenth iteration. It is not asked once a limit rules out advice.
+after every tenth iteration, also when no advice is left.
+
+**Reminder** (`advise::remind`). When progress advice was not followed by a file change, or
+a limit is reached, the harness writes the `consult` result itself: edit now, answer now,
+or ask the user. At most once in ten steps. New errors, and advice that failed to
+arrive, still go to the advisor. Without the reminder, a driver that ignored two pieces of advice used up the limit and
+then searched on unchecked. Edits made by a command are not noticed, so the text also fits
+work that has begun.
+
+**Abilities** (`advise::abilities`). The advisor is told the driver's tools and, unless
+`console.allow_network` is set, that its commands have no network. It used to suggest `curl` and `git push`, which had to fail.
 
 **Decisions** (`decide.rs`). Two allowed answers, the local one first. Anything else
 is a failure and stays local; three in a row switch decisions off until the

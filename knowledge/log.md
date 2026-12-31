@@ -2,6 +2,9 @@
 
 ## 2026-12-31
 
+* **Update**: A real session with `virtual/fast` made 57 calls and changed nothing. The
+  advisor now knows what the driver can do, and a driver that ignores advice is reminded to
+  get to a result: [agent](/modules/agent.md#virtual-models).
 * **Update**: Version 0.2.1: auto and don't-ask modes, plan approval, a guard for commands
   that run unasked, and an optional model for auto mode. See
   [policy](/modules/policy.md#session-modes), [tools](/modules/tools.md#unattended-commands),

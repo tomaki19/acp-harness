@@ -38,6 +38,7 @@ const SUMMARISER_MAX_TOKENS: u32 = 3000;
 
 /// How often a decision model is asked whether the work still gets anywhere.
 const CHECK_PROGRESS_EVERY: usize = 10;
+const NO_PROGRESS: &str = "the work does not seem to get anywhere";
 
 /// Coarse classification used by clients to render tool activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +408,10 @@ impl Agent {
         let mut detector = StuckDetector::default();
         let mut advice_used = 0usize;
         let mut limit_shown = false;
+        // Whether there was advice during the work, and no edit since. Advice on
+        // a hard request, before the first step, does not count.
+        let mut advice_ignored = false;
+        let mut next_reminder = 0usize;
         // Loaded here rather than by the caller, so subagents and research
         // branches follow the same instructions as the top level.
         let mut instructions =
@@ -418,7 +423,8 @@ impl Agent {
             && decide::needs_help(decisions, state, Question::Difficulty, sink, cancel).await
         {
             let reason = "the request looks hard";
-            advise::fetch(advisor, state, &mut advice_used, reason, sink, cancel).await;
+            let abilities = advise::abilities(registry);
+            advise::fetch(advisor, state, &mut advice_used, reason, &abilities, sink, cancel).await;
         }
 
         loop {
@@ -432,7 +438,7 @@ impl Agent {
             }
             if iterations >= limits.max_iterations {
                 sink.text(&format!(
-                    "\n[stopping: reached the {} iteration budget for this turn]\n",
+                    "\n[stopping: reached the limit of {} steps for this turn. Say \"continue\" to go on, or raise limits.max_iterations]\n",
                     limits.max_iterations
                 ));
                 return Ok(TurnResult {
@@ -680,6 +686,7 @@ impl Agent {
                         )
                         .await;
                     for (call, (view, outcome)) in group.iter().zip(done) {
+                        advice_ignored &= outcome.is_error || !advise::changes_files(call);
                         stuck = detector.record(call, &outcome).or(stuck);
                         add_result(state, call, &view, outcome, registry, &mut instructions).await;
                     }
@@ -697,8 +704,10 @@ impl Agent {
                     if question.is_empty() {
                         ToolOutcome::err("missing required argument: question")
                     } else {
+                        let abilities = advise::abilities(registry);
+                        let used = &mut advice_used;
                         let outcome =
-                            advise::consult(role, state, &mut advice_used, &question, cancel).await;
+                            advise::consult(role, state, used, &question, &abilities, cancel).await;
                         if !outcome.is_error {
                             detector.reset();
                             stuck = None;
@@ -715,6 +724,7 @@ impl Agent {
                             .await
                     };
                     stuck = detector.record(call, &outcome).or(stuck);
+                    advice_ignored &= outcome.is_error || !advise::changes_files(call);
                     outcome
                 };
                 sink.tool_finished(&view, &outcome);
@@ -729,18 +739,25 @@ impl Agent {
             {
                 let limit = advise::limit_reached(role, state, advice_used);
                 if stuck.is_none()
-                    && limit.is_none()
                     && iterations.is_multiple_of(CHECK_PROGRESS_EVERY)
                     && let Some(decisions) = &roles.decisions
                     && decide::needs_help(decisions, state, Question::Stuck, sink, cancel).await
                 {
-                    stuck = Some("the work does not seem to get anywhere");
+                    stuck = Some(NO_PROGRESS);
                 }
                 let Some(reason) = stuck else { continue };
                 detector.reset();
+                // The same question again would get the same answer. New errors
+                // are a new question.
+                let ignored = advice_ignored && reason == NO_PROGRESS;
+                let remind = (limit.is_some() || ignored) && iterations >= next_reminder;
                 match limit {
+                    None if ignored => {}
                     None => {
-                        advise::fetch(role, state, &mut advice_used, reason, sink, cancel).await;
+                        let abilities = advise::abilities(registry);
+                        let used = &mut advice_used;
+                        advice_ignored =
+                            advise::fetch(role, state, used, reason, &abilities, sink, cancel).await;
                     }
                     Some(limit) if !limit_shown => {
                         limit_shown = true;
@@ -750,6 +767,10 @@ impl Agent {
                         ));
                     }
                     Some(_) => {}
+                }
+                if remind {
+                    advise::remind(state, reason, sink);
+                    next_reminder = iterations + CHECK_PROGRESS_EVERY;
                 }
             }
         }

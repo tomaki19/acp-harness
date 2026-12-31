@@ -1056,6 +1056,55 @@ fn the_stuck_question_is_asked_every_ten_iterations() {
     assert_eq!(local.request_count(), 13);
 }
 
+/// Advice that was ignored is not bought again; the harness steps in itself,
+/// also when no advice is left.
+#[test]
+fn a_driver_that_ignores_advice_is_told_to_stop_searching() {
+    let ws = workspace("reminder");
+    let read = |n: usize| {
+        write(ws.path(), &format!("{n}.txt"), &format!("file {n}"));
+        call("read_file", &format!(r#"{{"path": "{n}.txt"}}"#))
+    };
+    let mut steps: Vec<_> = (0..20).map(read).collect();
+    steps.push(call("write_file", r#"{"path": "new", "content": "x"}"#));
+    steps.extend((20..39).map(read));
+    let local = MockOpenAi::start(steps, vec![]);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let small = answers(&["easy", "stuck", "stuck", "stuck", "stuck"]);
+    let config = decision_config(&local, &remote, &small)
+        .replace("max_iterations = 30", "max_iterations = 60")
+        .replace(ADVISOR, &format!("{ADVISOR}max_calls_per_turn = 2\n"));
+    let (mut harness, session) = start_virtual(&local, ws.path(), &config);
+    harness.prompt(&session, "read them all");
+
+    // Steps 10 and 30 are advised. At 20 the advice was ignored, at 40 used up.
+    assert_eq!(remote.request_count(), 2);
+    let reminded = |body: &serde_json::Value| last_message(body).contains("make the first edit now");
+    let at: Vec<_> = local.bodies().iter().enumerate().filter(|(_, body)| reminded(body)).map(|(n, _)| n).collect();
+    assert_eq!(at, [20, 40]);
+    assert!(shows(&harness, "Reminder to get to a result") >= 2);
+    let told = remote.bodies()[0]["messages"][0]["content"].to_string();
+    assert!(told.contains("read_file") && told.contains("no network"), "{told}");
+}
+
+/// New errors are a new question, also after ignored advice. Without advice left
+/// there is one reminder in ten steps, however often calls fail.
+#[test]
+fn new_errors_get_advice_before_reminders() {
+    let missing = |n: usize| call("read_file", &format!(r#"{{"path": "missing-{n}"}}"#));
+    let local = MockOpenAi::start((0..18).map(missing).collect(), vec![]);
+    let remote = MockOpenAi::start(vec![], vec![]);
+    let ws = workspace("new-errors");
+    let config = virtual_config(&local, &remote, &format!("{ADVISOR}max_calls_per_turn = 2\n"));
+    let (mut harness, session) = start_virtual(&local, ws.path(), &config);
+    harness.prompt(&session, "read it");
+    assert_eq!(remote.request_count(), 2);
+    let bodies = local.bodies();
+    let reminded = |body: &&serde_json::Value| last_message(body).contains("make the first edit now");
+    // Stuck at 3 and 6 (advice), 9 (reminder), 12, 15 and 18 (too soon).
+    assert_eq!(bodies.iter().filter(reminded).count(), 1);
+}
+
 #[test]
 fn cancelling_a_pending_decision_ends_the_turn() {
     let (local, remote) = (MockOpenAi::start(vec![], vec![]), MockOpenAi::start(vec![], vec![]));
