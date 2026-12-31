@@ -4,8 +4,8 @@ title: Live endpoint
 description: The local Lemonade server used for end-to-end verification, the models it serves, and how to configure the harness against it.
 tags: [runbook, endpoint, testing]
 generated:
-  by: process:okf-migrate
-  at: 2026-12-29T19:25:00Z
+  by: claude-code/opus-5.6
+  at: 2026-12-31T09:26:23Z
 ---
 
 # The test endpoint
@@ -44,7 +44,30 @@ HARNESS_MODEL=qwen3.5-4b-FLM ./target/debug/acp-harness --check
 The binary is at `~/.local/bin/acp-harness` and the default configuration at
 `~/.config/acp-harness/config.toml` already targets this server, so a bare
 `acp-harness` uses it. A second profile for the Mistral cloud API lives at
-`~/.config/acp-harness/config-mistral.toml`; see [state](/state.md).
+`~/.config/acp-harness/config-mistral.toml`, and one that combines both at
+`~/.config/acp-harness/config-hybrid.toml`; see [state](/state.md).
+
+# Local or remote
+
+Measured on 2026-12-31 with one small task (fix failing tests, add a method), checked
+by a hidden test. Single runs unless noted, so read it for speed, not for quality.
+
+| Driver | Time |
+|---|---|
+| `deepseek-v4-1-flash-1017` | 4 to 19 s, 5 runs |
+| the same with decisions by `qwen3.5-4b-FLM` | 8 to 11 s, 3 runs |
+| `mistral-medium-latest` | 12 s |
+| `zai-glm-5-3` | 33 s |
+| `Qwen4-35B-A3B-GGUF-UD-Q4_K_XL`, local, thinking off | 131 s |
+| `codestral-2508` | not done after 100 s and 91 tool calls |
+| `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF`, local, thinking off | not done after 170 s |
+
+- **Decisions are the one role that costs little locally**: about 1 s each on the NPU,
+  19 of 20 correct on difficulty. The model needs about 11 s to load, and decisions
+  are skipped until then.
+- **A local subagent is too slow** next to a remote driver: not done after 165 s
+  (Qwen4-35B, thinking on), against 14 s for the remote one.
+- **`mistral-5-flash` and `mistral-5-nano` refuse `temperature`.** Leave it unset for them.
 
 # Testing a reasoning model
 

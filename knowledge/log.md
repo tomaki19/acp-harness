@@ -1,5 +1,11 @@
 # Update Log
 
+## 2026-12-31
+
+* **Update**: Replaced the local-driver profile with `config-hybrid.toml` in
+  [state](/state.md), and recorded the measurements behind it in
+  [live endpoint](/operations/live-endpoint.md#local-or-remote).
+
 ## 2026-12-30
 
 * **Create**: Added MCP servers from the client ([mcp](/modules/mcp.md)), session modes

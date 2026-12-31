@@ -5,7 +5,7 @@ description: Branch, commit, test status, and what remains open, as of the last 
 tags: [status, handover]
 generated:
   by: claude-code/opus-5.6
-  at: 2026-12-30T17:11:37Z
+  at: 2026-12-31T09:26:23Z
 ---
 
 # Where the work stands
@@ -67,15 +67,17 @@ The harness is installed for the user and configured in two profiles:
 | Default profile | `~/.config/acp-harness/config.toml` — the local Lemonade server, `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL`, verified live |
 | Mistral profile | `~/.config/acp-harness/config-mistral.toml` — `https://api.mistral.ai/v1`, model `mistral-small-latest` |
 
-A third profile, `config-orchestrated.toml`, defines `virtual/inkling-glm`: the local
-Inkling model drives, `qwen3.5-4b-FLM` decides, `zai-glm-5-3` at Mistral advises.
+A third profile, `config-hybrid.toml`, defines `virtual/fast`: `deepseek-v4-1-flash-1017`
+at Mistral drives, `qwen3.5-4b-FLM` on the local NPU decides, `zai-glm-5-3` at Mistral
+advises. Why the driver is remote is measured in
+[live endpoint](/operations/live-endpoint.md#local-or-remote).
 
 The Mistral profile's key works. Use the profile with
 `acp-harness --config ~/.config/acp-harness/config-mistral.toml` or the
 `HARNESS_CONFIG` variable.
 
-Both profiles are registered in Paseo (`~/.paseo/config.json` under
-`agents.providers`) as `acp-harness` and `acp-harness-mistral`, each running
+All three profiles are registered in Paseo (`~/.paseo/config.json` under
+`agents.providers`) as `acp-harness`, `acp-harness-mistral` and `acp-harness-hybrid`, each running
 the binary with its own `--config`. `paseo provider diagnostic acp-harness`
 reports Ready. A launch through Paseo exposed that Paseo pins a model by
 sending `session/set_model`, which the vendored ACP SDK predates; the harness
