@@ -666,7 +666,7 @@ mod tests {
             }
         });
         let config = BrowserConfig { allow_private_networks: true, ..BrowserConfig::default() };
-        let http = reqwest::Client::builder()
+        let http = crate::http::client()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -907,7 +907,7 @@ mod tests {
             );
         });
         let config = BrowserConfig { allow_private_networks: true, ..BrowserConfig::default() };
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = crate::http::client().no_proxy().build().unwrap();
         let args = serde_json::json!({ "url": url });
         let out = fetch_url(&http, &config, &args, &Asks::default(), &CancellationToken::new()).await;
         assert!(out.output.ends_with("def f():\n    if x:\n        return 1"), "{}", out.output);

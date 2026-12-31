@@ -20,7 +20,7 @@ generated:
 
 | Method | Use |
 |---|---|
-| `LlmClient::new(&LlmConfig)` | Builds the `reqwest` client: timeouts, extra headers, optional bearer key |
+| `LlmClient::new(&LlmConfig)` | Builds the `reqwest` client: timeouts, extra headers, optional bearer key. Built on `http::client`, which sets the TLS provider and trusts the bundled certificates, not those of the system: without any there, `reqwest` builds no client at all |
 | `stream(&ChatRequest, &CancellationToken, &mut impl FnMut(LlmEvent))` | Streaming turn; deltas arrive as `LlmEvent::Text` / `LlmEvent::Reasoning` |
 | `complete(&ChatRequest)` | Non-streaming convenience wrapper |
 | `complete_cancellable(&ChatRequest, &CancellationToken)` | What `maybe_compact` uses for summarisation |

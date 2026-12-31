@@ -18,7 +18,7 @@ generated:
 | Before that | MCP servers from the client, session modes, slash commands (`af0ecc1`) |
 | Then | Virtual models, `010ff86` to the commit that documents them. Stage 2 (review, takeover) is only outlined in the design |
 | Earlier | `fceb946` (`AGENTS.md` and skills), `ad8964b` (model detection), `66a3b50` (tolerate `session/set_model`), `b63775c`, `c89edce` (packaging), `e823033`/`ea751cc` (review fixes) |
-| Tests | 188 unit and main + 53 integration, 0 failing |
+| Tests | 188 unit and main + 54 integration, 0 failing |
 | Clippy | one known warning (complex `Pin` type) |
 | Live end-to-end | `python3 scripts/acp_smoke.py` passes: `end_turn`, 3 iterations, file written and read back; `paseo provider diagnostic acp-harness` reports `models=9` from the live Lemonade catalog |
 

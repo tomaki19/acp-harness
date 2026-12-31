@@ -10,12 +10,14 @@
 //! * [`mcp`] — tools of the MCP servers a client passes in.
 //! * [`policy`] — path containment and approval rules.
 //! * [`llm`] — an OpenAI-protocol client, streaming or blocking.
+//! * `http` — what the HTTP clients have in common.
 //! * [`config`] — defaults, TOML, environment overrides.
 
 pub mod acp;
 pub mod acp_client;
 pub mod agent;
 pub mod config;
+mod http;
 pub mod llm;
 pub mod mcp;
 pub mod policy;

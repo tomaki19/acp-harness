@@ -299,7 +299,8 @@ impl Tree {
             if bytes > MAX_FILE_BYTES {
                 bail!("the changeable files are larger than {} MiB", MAX_FILE_BYTES >> 20);
             }
-            found.insert(name, (std::fs::read(entry.path())?, metadata.permissions().mode()));
+            let mode = walkdir::os::unix::PermissionsExt::mode(&metadata.permissions());
+            found.insert(name, (std::fs::read(entry.path())?, mode));
         }
         Ok(found)
     }

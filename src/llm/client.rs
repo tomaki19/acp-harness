@@ -60,7 +60,7 @@ struct Streamed<'a> {
 
 impl LlmClient {
     pub fn new(config: &LlmConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = crate::http::client()
             .timeout(Duration::from_secs(config.request_timeout_secs))
             .read_timeout(Duration::from_secs(config.read_timeout_secs))
             .connect_timeout(Duration::from_secs(15))

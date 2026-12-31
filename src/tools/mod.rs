@@ -193,7 +193,7 @@ impl ToolRegistry {
         // connection cannot reach this host. Proxy discovery is disabled
         // because a proxy would make the connection to an address the check
         // never saw.
-        let http = reqwest::Client::builder()
+        let http = crate::http::client()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(config.browser.timeout_secs))

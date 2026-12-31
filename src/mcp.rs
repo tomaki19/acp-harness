@@ -273,11 +273,6 @@ async fn open(server: McpServer, cwd: &Path) -> Result<(Connection, Option<Group
             client.serve(transport).await?
         }
         McpServer::Http(server) => {
-            // Used for https only. Installing it twice is refused, which is fine.
-            // Deprecated for lacking post-quantum key exchange; it is what the
-            // harness's other HTTP client uses, and the alternative is in C.
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let mut headers = std::collections::HashMap::new();
             for header in &server.headers {
                 headers.insert(
@@ -288,6 +283,8 @@ async fn open(server: McpServer, cwd: &Path) -> Result<(Connection, Option<Group
                     })?,
                 );
             }
+            // The client of the library, which keeps the headers on their site.
+            crate::http::init_tls();
             let mut config = StreamableHttpClientTransportConfig::with_uri(server.url);
             config.custom_headers = headers;
             client.serve(StreamableHttpClientTransport::from_config(config)).await?

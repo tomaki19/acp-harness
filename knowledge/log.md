@@ -8,6 +8,8 @@
   parallel calls and the new scored search in [agent](/modules/agent.md);
   settings in [config](/modules/config.md). A second review found six smaller gaps,
   fixed with tests.
+* **Update**: Updated the dependencies, with `reqwest` 0.13, `toml` 1 and `walkdir` 3. What
+  the HTTP clients trust is in [llm](/modules/llm.md).
 * **Update**: Rewrote [eight shapes](/shapes.md): it called every shape done, although two
   meant something else in the talk.
 * **Update**: Replaced the local-driver profile with `config-hybrid.toml` in

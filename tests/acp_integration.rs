@@ -1529,6 +1529,21 @@ fn an_http_mcp_server_gets_its_headers() {
 }
 
 #[test]
+fn no_system_certificates_are_needed() {
+    let out = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
+        .args(["--check", "--base-url", "http://127.0.0.1:1/v1", "--model", "m"])
+        .env("HARNESS_CONFIG", "/dev/null")
+        .env("SSL_CERT_FILE", "/nonexistent")
+        .env("SSL_CERT_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    // Nobody listens there, but it got as far as asking.
+    assert!(!text.contains("client setup failed") && text.contains("127.0.0.1:1"), "{text}");
+}
+
+#[test]
 fn plan_mode_only_reads_whatever_the_configuration_allows() {
     let write_it = || call("write_file", r#"{"path": "a", "content": "x"}"#);
     let mock = MockOpenAi::start(

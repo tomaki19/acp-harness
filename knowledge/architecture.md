@@ -16,6 +16,7 @@ generated:
 | `agent` | `src/agent/mod.rs`, `context.rs`, `prompt.rs`, `session.rs`, `instructions.rs`, `skills.rs`, `roles.rs`, `decide.rs`, `advise.rs`, `improve.rs` | no | no |
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `browser.rs` | no | only in `fetch_url` |
+| `http` | `src/http.rs` | no | yes |
 | `mcp` | `src/mcp.rs` | only the `McpServer` type | through `rmcp` |
 | `policy` | `src/policy.rs` | no | no |
 
