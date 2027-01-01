@@ -118,7 +118,11 @@ steps to steal a key: read it, and send it out.
   `readOnlyHint` are written by the server and decide nothing.
 - **Tool names start with `mcp__`**, so a server cannot replace a built-in tool.
 - **The harness's key is not passed on.** `HARNESS_API_KEY` is removed from the
-  environment of a server, and of a peer agent.
+  environment of a server, and of a peer agent. Neither is sandboxed, so either could
+  still read the files with keys.
+- **A key is sent only to the origin it was given for**, whether inherited from `[llm]` or
+  [stored](/modules/config.md#stored-keys). `LlmClient` follows redirects on the same
+  server only, which keeps prompts and `extra_headers` there too.
 - **A relative program is resolved where the harness runs, not in the workspace**, or
   a cloned repository could supply it.
 - **Servers end with the harness.** Closing their input is not enough for all of

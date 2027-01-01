@@ -96,7 +96,7 @@ pub async fn detect(config: &Config) -> ModelCatalog {
             continue;
         }
         let resolved = backend.resolve(&config.llm);
-        if resolved.api_key.is_none() && config.llm.api_key.is_some() {
+        if resolved.api_key.is_none() && config.llm.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
             tracing::info!(backend = %backend.name, "no api_key set; the one from [llm] is not sent to another server");
         }
         backends.push((backend.name.clone(), resolved));

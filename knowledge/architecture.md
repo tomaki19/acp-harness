@@ -17,6 +17,7 @@ generated:
 | `llm` | `src/llm/client.rs`, `types.rs` | no | yes |
 | `tools` | `src/tools/mod.rs`, `fs.rs`, `shell.rs`, `guard.rs`, `browser.rs` | no | only in `fetch_url` |
 | `http` | `src/http.rs` | no | yes |
+| `credentials` | `src/credentials.rs` | no | no |
 | `mcp` | `src/mcp.rs` | only the `McpServer` type | through `rmcp` |
 | `policy` | `src/policy.rs` | no | no |
 

@@ -56,6 +56,8 @@ pub enum JsonStep {
 pub struct MockOpenAi {
     pub addr: String,
     pub requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// The `Authorization` header of every request, model probes included.
+    keys: Arc<Mutex<Vec<Option<String>>>>,
     _models: Arc<Mutex<Vec<String>>>,
     _keep: std::thread::JoinHandle<()>,
 }
@@ -79,11 +81,13 @@ impl MockOpenAi {
         let json_script = Arc::new(Mutex::new(VecDeque::from(json)));
         let models_script = Arc::new(Mutex::new(models));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let keys = Arc::new(Mutex::new(Vec::new()));
 
         let thread_stream = stream_script.clone();
         let thread_json = json_script.clone();
         let thread_models = models_script.clone();
         let thread_requests = requests.clone();
+        let thread_keys = keys.clone();
         let keep = std::thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { break };
@@ -91,17 +95,23 @@ impl MockOpenAi {
                 let json = thread_json.clone();
                 let models = thread_models.clone();
                 let requests = thread_requests.clone();
+                let keys = thread_keys.clone();
                 std::thread::spawn(move || {
-                    serve_connection(socket, stream, json, models, requests);
+                    serve_connection(socket, stream, json, models, requests, keys);
                 });
             }
         });
 
-        Self { addr, requests, _models: models_script, _keep: keep }
+        Self { addr, requests, keys, _models: models_script, _keep: keep }
     }
 
     pub fn base_url(&self) -> String {
         format!("http://{addr}/v1", addr = self.addr)
+    }
+
+    /// The `Authorization` headers received since the last call.
+    pub fn take_keys(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.keys.lock().unwrap())
     }
 
     pub fn request_count(&self) -> usize {
@@ -120,8 +130,13 @@ fn serve_connection(
     json_script: Arc<Mutex<VecDeque<JsonStep>>>,
     models_script: Arc<Mutex<Vec<String>>>,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    keys: Arc<Mutex<Vec<Option<String>>>>,
 ) {
     let Some((head, body)) = read_request(&mut socket) else { return };
+    keys.lock().unwrap().push(head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_string())
+    }));
 
     // Model detection probes: `GET <base>/models`, no body.
     if head.starts_with("GET") {
@@ -369,18 +384,29 @@ impl Harness {
     /// Spawns the binary with a config that points at `mock`, in a fresh
     /// workspace directory.
     pub fn spawn(_mock: &MockOpenAi, _workspace: &Path, config_toml: &str) -> Self {
+        // The key must not reach the programs the harness starts.
+        Self::spawn_with(config_toml, |command| {
+            command.env("HARNESS_API_KEY", "harness-test-key");
+        })
+    }
+
+    /// As [`Harness::spawn`], with an environment of the test's own.
+    pub fn spawn_with(config_toml: &str, environment: impl FnOnce(&mut Command)) -> Self {
         let dir = tempfile::tempdir().expect("config dir");
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, config_toml).expect("write config");
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_acp-harness"));
+        command
             .env("HARNESS_CONFIG", &config_path)
             .env("HARNESS_LOG", "warn")
-            // Must not reach the programs the harness starts.
-            .env("HARNESS_API_KEY", "harness-test-key")
-            // Never the sessions of whoever runs the tests.
+            // Never the keys and sessions of whoever runs the tests.
+            .env_remove("HARNESS_API_KEY")
+            .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
-            .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"));
+        environment(&mut command);
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

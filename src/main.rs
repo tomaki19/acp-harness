@@ -3,7 +3,9 @@
 //! Default mode is the ACP server over stdio, which is what editors and tools
 //! like Paseo spawn. `--check` validates the endpoint and model before a client
 //! gets involved, and `--print-config` shows the effective configuration.
+//! `login` stores an API key for every profile.
 
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,9 +13,11 @@ use std::time::Duration;
 use acp_harness::Config;
 use acp_harness::agent::decide::{self, Question};
 use acp_harness::agent::roles::DecisionRoles;
-use acp_harness::config::DecisionsConfig;
+use acp_harness::config::{DecisionsConfig, KeySources, LlmConfig};
+use acp_harness::credentials::{self, Credentials};
 use acp_harness::llm::LlmClient;
-use clap::Parser;
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
@@ -24,6 +28,9 @@ use tokio_util::sync::CancellationToken;
     long_about = None
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Configuration file. Defaults to $XDG_CONFIG_HOME/acp-harness/config.toml.
     #[arg(short, long, env = "HARNESS_CONFIG", value_name = "PATH")]
     config: Option<PathBuf>,
@@ -54,6 +61,25 @@ struct Cli {
     init_config: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Store the API key of a server, for every profile that sets none.
+    ///
+    /// Asks for the key, or reads it from standard input. It is tried first,
+    /// and stored only if the server accepts it.
+    Login {
+        /// Base URL including the /v1 prefix, e.g. https://api.mistral.ai/v1
+        #[arg(value_name = "BASE_URL")]
+        url: String,
+    },
+    /// Remove the stored API key of a server.
+    Logout {
+        /// Any URL on that server.
+        #[arg(value_name = "BASE_URL")]
+        url: String,
+    },
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -67,6 +93,21 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+
+    let done = match &cli.command {
+        Some(Command::Login { url }) => Some(login(url)),
+        Some(Command::Logout { url }) => Some(logout(url)),
+        None => None,
+    };
+    if let Some(result) = done {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("acp-harness: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if cli.init_config {
         return write_example_config();
@@ -87,6 +128,16 @@ fn main() -> ExitCode {
     if let Some(model) = cli.model {
         config.llm.model = model;
     }
+
+    let stored = match Credentials::default_path().map(|path| Credentials::load(&path)) {
+        Some(Ok(stored)) => stored,
+        None => Credentials::default(),
+        Some(Err(error)) => {
+            eprintln!("acp-harness: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let key_sources = config.apply_stored_keys(&stored);
 
     if cli.print_config {
         // Never print the secret: this output gets pasted into issues.
@@ -109,7 +160,7 @@ fn main() -> ExitCode {
     };
 
     if cli.check {
-        return runtime.block_on(check_endpoint(config));
+        return runtime.block_on(check_endpoint(config, &key_sources));
     }
 
     if !cli.check_decisions.is_empty() {
@@ -124,6 +175,58 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Stores the API key of a server, once the server has accepted it.
+fn login(url: &str) -> Result<()> {
+    let server = credentials::origin(url)?;
+    let path = Credentials::default_path().context("cannot determine a config directory")?;
+    // Before asking, so that a file that cannot be used is reported first.
+    let mut stored = Credentials::load(&path)?;
+
+    let key = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("API key for {server}: ")).context("reading the key")?
+    } else {
+        let mut piped = String::new();
+        std::io::stdin().take(64 * 1024).read_to_string(&mut piped).context("reading the key")?;
+        piped
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("no key was given; nothing was stored");
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        bail!("an API key is one word of plain characters; nothing was stored");
+    }
+
+    let client = LlmClient::new(&LlmConfig {
+        base_url: url.to_string(),
+        api_key: Some(key.to_string()),
+        request_timeout_secs: 30,
+        ..LlmConfig::default()
+    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    if let Err(error) = runtime.block_on(client.list_models()) {
+        bail!("nothing was stored, since the key could not be checked: {error:#}");
+    }
+
+    stored.set(url, key)?;
+    stored.save(&path)?;
+    println!("stored the API key for {server} in {}", path.display());
+    Ok(())
+}
+
+fn logout(url: &str) -> Result<()> {
+    let server = credentials::origin(url)?;
+    let path = Credentials::default_path().context("cannot determine a config directory")?;
+    let mut stored = Credentials::load(&path)?;
+    if stored.remove(url)? {
+        stored.save(&path)?;
+        println!("removed the API key for {server}");
+    } else {
+        println!("no API key is stored for {server}");
+    }
+    Ok(())
 }
 
 /// Scores models on examples with known answers, to pick decision models.
@@ -161,20 +264,16 @@ async fn check_decisions(config: &Config, ids: &[String]) -> ExitCode {
 
 /// Verifies the endpoint is reachable, the model exists, and tool calling
 /// round-trips. Run before blaming the agent for odd behaviour.
-async fn check_endpoint(config: Config) -> ExitCode {
+async fn check_endpoint(config: Config, key_sources: &KeySources) -> ExitCode {
     println!("endpoint: {}", config.llm.base_url);
     println!("model:    {}", config.llm.model);
-    println!(
-        "api key:  {}",
-        if config.llm.api_key.is_some() { "configured" } else { "none" }
-    );
-    for backend in &config.backends {
+    println!("api key:  {}", key_sources.main);
+    for (backend, key_source) in config.backends.iter().zip(&key_sources.backends) {
         println!(
-            "backend:  {} at {} (model {}, api key {})",
+            "backend:  {} at {} (model {}, api key {key_source})",
             backend.name,
             backend.base_url,
             backend.model.clone().unwrap_or_else(|| "<inherits [llm]>".into()),
-            if backend.api_key.is_some() { "configured" } else { "none" }
         );
     }
 
@@ -336,7 +435,8 @@ const EXAMPLE_CONFIG: &str = r#"# acp-harness configuration
 # OpenAI-protocol base URL, including the version prefix.
 base_url = "http://127.0.0.1:13305/v1"
 model = "Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL"
-# Omit or leave unset for endpoints that do not authenticate.
+# Better not set here: `acp-harness login <base_url>` stores the key once, for
+# every profile. A key set here goes first, and "" sends none.
 # api_key = "sk-..."
 # Unset by default: reasoning models reject a non-default temperature. Set only
 # if the model supports it.
@@ -480,6 +580,7 @@ tool_timeout_secs = 600
 # [[backends]]
 # name = "remote"
 # base_url = "https://api.example.com/v1"
+# Unset, the key stored with `acp-harness login` is used.
 # api_key = "..."
 
 # Optional: several models offered as one, selectable as "virtual/local-first".

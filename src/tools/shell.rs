@@ -317,7 +317,12 @@ fn credential_covers(home: &Path, visible: Option<&[PathBuf]>) -> Vec<String> {
     let Ok(real_home) = home.canonicalize() else { return args };
 
     let mut hidden: Vec<PathBuf> = HIDDEN_IN_HOME.iter().map(|path| home.join(path)).collect();
-    hidden.extend(Config::default_path().and_then(|path| path.parent().map(Path::to_path_buf)));
+    if let Some(folder) = Config::default_path().as_deref().and_then(Path::parent) {
+        // Each file as well: it may be a link to a place outside the folder.
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        hidden.push(folder.to_path_buf());
+        hidden.extend(files.map(|file| file.path()));
+    }
     hidden.push(SessionStore::default_root());
     if let Some(cargo) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
         hidden.extend([cargo.join("credentials"), cargo.join("credentials.toml")]);

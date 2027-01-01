@@ -1,5 +1,11 @@
 # Update Log
 
+## 2027-01-01
+
+* **Update**: Version 0.3.0: API keys can be stored once per server, with `login` and
+  `logout`: [config](/modules/config.md#stored-keys). A review led to following redirects
+  on the same server only, and to hiding configuration files that are links.
+
 ## 2026-12-31
 
 * **Update**: A real session with `virtual/fast` made 57 calls and changed nothing. The

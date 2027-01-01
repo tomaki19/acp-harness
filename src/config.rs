@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::{Credentials, origin};
 use crate::policy::SessionMode;
 
 /// Root configuration for the harness.
@@ -606,8 +607,9 @@ impl Config {
             self.llm.model = v;
         }
         if let Ok(v) = std::env::var("HARNESS_API_KEY") {
-            // An explicitly empty value means "no key".
-            self.llm.api_key = Some(v).filter(|s| !s.trim().is_empty());
+            // An explicitly empty value means "no key". It is kept as such, so
+            // that no stored key takes its place.
+            self.llm.api_key = Some(if v.trim().is_empty() { String::new() } else { v });
         }
         if let Ok(v) = std::env::var("HARNESS_ALLOW_NETWORK") {
             self.console.allow_network = parse_bool("HARNESS_ALLOW_NETWORK", &v)?;
@@ -623,6 +625,33 @@ impl Config {
                 .with_context(|| "HARNESS_MAX_ITERATIONS must be an integer")?;
         }
         Ok(())
+    }
+
+    /// Fills in stored keys where neither the profile nor the environment says
+    /// anything about one; an empty key says "none". Call it once the base URLs
+    /// are final. Returns where each key comes from.
+    pub fn apply_stored_keys(&mut self, stored: &Credentials) -> KeySources {
+        let own = |key: &str| if key.is_empty() { KeySource::None } else { KeySource::Given };
+        let look_up = |url: &str, key: &mut Option<String>| match key {
+            Some(key) => own(key),
+            None => {
+                *key = stored.get(url).map(str::to_string);
+                if key.is_some() { KeySource::Stored } else { KeySource::None }
+            }
+        };
+        let main = look_up(&self.llm.base_url, &mut self.llm.api_key);
+        let mut backends = Vec::new();
+        for backend in &mut self.backends {
+            // On the same server, the key of `[llm]` is inherited.
+            let inherits =
+                backend.api_key.is_none() && same_origin(&backend.base_url, &self.llm.base_url);
+            backends.push(if inherits {
+                main
+            } else {
+                look_up(&backend.base_url, &mut backend.api_key)
+            });
+        }
+        KeySources { main, backends }
     }
 
     /// The session store, when persistence is enabled.
@@ -676,12 +705,37 @@ impl Config {
     }
 }
 
+/// Where the API key of an endpoint comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    None,
+    /// The profile or the environment.
+    Given,
+    /// [`Credentials`].
+    Stored,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySources {
+    /// The endpoint of `[llm]`.
+    pub main: KeySource,
+    /// In the order of [`Config::backends`].
+    pub backends: Vec<KeySource>,
+}
+
+impl std::fmt::Display for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Given => "from the profile or environment",
+            Self::Stored => "stored by login",
+        })
+    }
+}
+
 /// Whether two URLs point at the same scheme, host, and port.
 fn same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => a.origin() == b.origin(),
-        _ => false,
-    }
+    matches!((origin(a), origin(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn parse_bool(name: &str, raw: &str) -> Result<bool> {
@@ -783,6 +837,51 @@ mod tests {
         let text = toml::to_string_pretty(&with_backend().redacted()).unwrap();
         assert!(!text.contains("secret"), "{text}");
         assert_eq!(text.matches("<redacted>").count(), 2);
+    }
+
+    #[test]
+    fn stored_keys_fill_only_what_is_left_open() {
+        use KeySource::{Given, None as Nothing, Stored};
+        let mut stored = Credentials::default();
+        stored.set("https://main.test/v1", "STORED-MAIN").unwrap();
+        stored.set("https://other.test/v1", "STORED-OTHER").unwrap();
+
+        // Applies them to `[llm]` and one backend: the sources, and the keys sent.
+        let apply = |main: Option<&str>, url: &str, key: Option<&str>| {
+            let mut config = Config::default();
+            config.llm.base_url = "https://main.test/v1".into();
+            config.llm.api_key = main.map(str::to_string);
+            config.backends.push(BackendConfig {
+                name: "b".into(),
+                base_url: url.into(),
+                api_key: key.map(str::to_string),
+                ..BackendConfig::default()
+            });
+            let sources = config.apply_stored_keys(&stored);
+            let sent = |id| config.split_model_id(id).unwrap().0.api_key.unwrap_or_default();
+            (sources, sent("default/m"), sent("b/m"))
+        };
+        let (same, other) = ("https://main.test/x", "https://other.test/v1");
+        let case = |[first, second]: [KeySource; 2], main: &str, backend: &str| {
+            let sources = KeySources { main: first, backends: vec![second] };
+            (sources, main.to_string(), backend.to_string())
+        };
+        assert_eq!(
+            apply(None, other, None),
+            case([Stored, Stored], "STORED-MAIN", "STORED-OTHER")
+        );
+        assert_eq!(apply(Some("M"), other, Some("B")), case([Given, Given], "M", "B"));
+        // The key of `[llm]` goes before a stored one on the same server.
+        assert_eq!(apply(Some("M"), same, None), case([Given, Given], "M", "M"));
+        assert_eq!(apply(None, same, None), case([Stored, Stored], "STORED-MAIN", "STORED-MAIN"));
+        // An empty key means none, whatever is stored.
+        assert_eq!(apply(Some(""), other, Some("")), case([Nothing, Nothing], "", ""));
+        assert_eq!(apply(Some(""), same, None), case([Nothing, Nothing], "", ""));
+        // Nothing is stored for this port.
+        assert_eq!(
+            apply(None, "https://main.test:1/v1", None),
+            case([Stored, Nothing], "STORED-MAIN", "")
+        );
     }
 
     #[test]

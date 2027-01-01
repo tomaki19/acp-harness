@@ -26,14 +26,27 @@ export HARNESS_MODEL=your-model-name
 ./target/release/acp-harness
 ```
 
-A remote endpoint is the same, with a key supplied through the environment
-rather than the command line, because argv is world-readable:
+A remote endpoint is the same, with an API key that is stored once:
 
 ```sh
+acp-harness login https://api.example.com/v1    # asks for the key
 export HARNESS_BASE_URL=https://api.example.com/v1
 export HARNESS_MODEL=your-model-name
-export HARNESS_API_KEY=sk-...
 ```
+
+Every configuration file that sets no key for that server then uses it, so a new
+key has to be entered in one place only. `login` tries the key first and stores it
+only if the server lists its models for it; a few servers do that for any key. It
+also reads the key from standard input, but takes none as an argument, because
+argv is world-readable. `acp-harness logout <url>` removes the key.
+
+Keys are stored unencrypted in `$XDG_CONFIG_HOME/acp-harness/credentials.toml`
+(`~/.config` if that is not set), also for a profile kept elsewhere. Only you can
+read the file, and sandboxed commands of the agent cannot see it. MCP servers and
+peer agents are not sandboxed and run with your rights. Each key is sent
+only to the scheme, host and port it was stored for. A key from `HARNESS_API_KEY`
+or `api_key` goes first, and an empty one means that none is sent. `--check` says
+where each key comes from.
 
 For endpoints whose models are picky about request fields:
 
@@ -217,8 +230,7 @@ needed. Without this section nothing changes: one model does everything.
 ```toml
 [[backends]]
 name = "remote"
-base_url = "https://api.example.com/v1"
-api_key = "sk-..."
+base_url = "https://api.example.com/v1"   # its key: `acp-harness login`
 
 [[virtual_models]]
 name = "local-first"
@@ -234,8 +246,8 @@ model = "default/a-small-model"
 model = "remote/a-large-model"
 ```
 
-A backend on another server never receives the key from `[llm]`; give it its own
-`api_key`. A backend on the same server inherits it.
+A backend on another server never receives the key from `[llm]`. Store its key
+with `acp-harness login`, or set `api_key`. A backend on the same server inherits it.
 
 Only `driver` is required, and `subagent` and `summariser` fall back to it. The
 advisor is asked when

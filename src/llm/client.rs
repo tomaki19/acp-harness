@@ -64,6 +64,7 @@ impl LlmClient {
             .timeout(Duration::from_secs(config.request_timeout_secs))
             .read_timeout(Duration::from_secs(config.read_timeout_secs))
             .connect_timeout(Duration::from_secs(15))
+            .redirect(same_server_redirects())
             .build()
             .context("building HTTP client")?;
         Ok(Self { http, config: config.clone(), meter: UsageMeter::default() })
@@ -102,6 +103,12 @@ impl LlmClient {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            // Some servers repeat the key they refuse. Before the cut, which
+            // could leave a part of it.
+            let body = match self.config.api_key.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => body.replace(key, "<key>"),
+                None => body,
+            };
             bail!("GET {url} returned {status}: {}", truncate(&body, 500));
         }
         let parsed: serde_json::Value =
@@ -506,6 +513,15 @@ fn handle_frame(
         accumulator.apply(chunk);
     }
     Ok(outcome)
+}
+
+/// Prompts and configured headers are meant for one server. A redirect that
+/// leads to another is returned as the answer, and so becomes an error.
+fn same_server_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same = attempt.previous().first().map(|url| url.origin()) == Some(attempt.url().origin());
+        if same && attempt.previous().len() <= 5 { attempt.follow() } else { attempt.stop() }
+    })
 }
 
 fn truncate(text: &str, limit: usize) -> String {

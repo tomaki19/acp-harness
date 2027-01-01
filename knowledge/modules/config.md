@@ -24,13 +24,31 @@ a silently ignored line — keep it that way.
 **TOML has no `null`**, so an option that can be *unset* must default to the unset
 value. `temperature` is `None` by default for exactly this reason.
 
+# Stored keys
+
+`acp-harness login <base_url>` stores an API key for all profiles, and `logout` removes
+it (`src/credentials.rs`). Before, each profile had its own copy, and one kept a revoked
+key after the other was updated.
+
+- **File**: `credentials.toml` beside the default configuration file, whichever profile is
+  in use. Mode 0600, replaced by a rename. If others may access it, the harness refuses
+  to start. Neither an error nor `--check` ever shows a key.
+- **Order**: `HARNESS_API_KEY` or the profile's `api_key`; for a backend on the same server,
+  the key of `[llm]`; then the stored key. An empty key is a decision for "none" and is
+  kept as `Some("")`, so that no stored key replaces it.
+- **Origin**: scheme, host and port must match. `Config::apply_stored_keys` runs after
+  `--base-url`, so it sees the server that is really used.
+- **Sandbox**: commands see neither the folder nor the files its links lead to.
+- `login` stores a key only if `GET /models` accepts it. An endpoint that lists its models
+  for anyone proves nothing.
+
 # `llm`
 
 | Key | Default | Why |
 |---|---|---|
 | `base_url` | `http://127.0.0.1:13305/v1` | A stock local Lemonade server; includes the `/v1` prefix |
 | `model` | `Inkling-2-Mini-GGUF-modelscope-UD-Q4_K_XL` | The model installed on the test box |
-| `api_key` | unset | Optional; sent as a bearer token when present |
+| `api_key` | unset: the [stored key](#stored-keys), if any | Optional; sent as a bearer token when present |
 | `temperature` | unset (omitted) | Reasoning models reject any value but their own default |
 | `max_tokens` | unset | Server default |
 | `max_tokens_field` | `max_tokens` | `max_completion_tokens` for OpenAI reasoning models |
@@ -54,7 +72,7 @@ always come from `[llm]`. `[llm]` itself is always the backend named `default`.
 | `name` | *(required)* | Key in `backend/model` ids; must be unique and must not be `default` |
 | `base_url` | *(required)* | Same shape as `[llm].base_url`, including the API prefix |
 | `model` | inherits `[llm].model` | Model for this backend when it is probed or selected |
-| `api_key` | inherits on the same server only | Sent as a bearer token when present |
+| `api_key` | inherits on the same server only, else the stored key | Sent as a bearer token when present |
 | `temperature`, `max_tokens`, `max_tokens_field`, `echo_reasoning`, `reasoning_levels` | inherit | Per-endpoint request shape |
 
 A backend that cannot be reached at startup is skipped with a warning; the
@@ -81,8 +99,8 @@ Optional, empty by default. Models are named by `backend/model` ids. See
 | `advisor.max_context_tokens` | 6000 | Size of the brief, by the harness's estimate |
 
 An empty `api_key` on a backend sends no key. An unset one inherits the key of
-`[llm]` only if scheme, host and port match; otherwise no key is sent and an info
-line says so. `extra_headers` of `[llm]` still go to every backend.
+`[llm]` only if scheme, host and port match; otherwise the stored key is sent, or none,
+and then an info line says so. `extra_headers` of `[llm]` still go to every backend.
 
 # `limits`
 

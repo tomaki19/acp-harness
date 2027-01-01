@@ -12,11 +12,13 @@
 //! * [`llm`] — an OpenAI-protocol client, streaming or blocking.
 //! * `http` — what the HTTP clients have in common.
 //! * [`config`] — defaults, TOML, environment overrides.
+//! * [`credentials`] — API keys stored once per server.
 
 pub mod acp;
 pub mod acp_client;
 pub mod agent;
 pub mod config;
+pub mod credentials;
 mod http;
 pub mod llm;
 pub mod mcp;

@@ -1,6 +1,6 @@
 [package]
 name = "acp-harness"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "A local, sandboxed AI agent harness speaking the Agent Client Protocol"
 license = "MIT"
@@ -53,6 +53,7 @@ rmcp = { version = "3.17.1", default-features = false, features = [
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 webpki-root-certs = "1"
+rpassword = "8.0.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

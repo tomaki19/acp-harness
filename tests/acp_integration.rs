@@ -1582,6 +1582,7 @@ fn no_system_certificates_are_needed() {
     let out = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
         .args(["--check", "--base-url", "http://127.0.0.1:1/v1", "--model", "m"])
         .env("HARNESS_CONFIG", "/dev/null")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("SSL_CERT_FILE", "/nonexistent")
         .env("SSL_CERT_DIR", "/nonexistent")
         .output()
@@ -1590,6 +1591,154 @@ fn no_system_certificates_are_needed() {
     let text = String::from_utf8_lossy(&text);
     // Nobody listens there, but it got as far as asking.
     assert!(!text.contains("client setup failed") && text.contains("127.0.0.1:1"), "{text}");
+}
+
+/// Runs the binary with `input` on stdin and its configuration in `folder`.
+/// Returns whether it succeeded, and all it printed.
+fn run_cli(folder: &std::path::Path, args: &[&str], input: &str) -> (bool, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_acp-harness"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", folder)
+        .env_remove("HARNESS_CONFIG")
+        .env_remove("HARNESS_API_KEY")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may end without reading.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8_lossy(&text).into_owned())
+}
+
+#[test]
+fn a_stored_key_is_used_by_every_profile_until_it_is_removed() {
+    let ws = workspace("login");
+    let folder = tempfile::tempdir().unwrap();
+    let mock = MockOpenAi::start(vec![], vec![]);
+    let url = mock.base_url();
+    let bearer = |key: &str| Some(format!("Bearer {key}"));
+    let keys_of_a_prompt = |environment: &dyn Fn(&mut Command)| {
+        mock.take_keys();
+        let mut harness = Harness::spawn_with(&config_for(&mock, 10, 0.9), |command| {
+            command.env("XDG_CONFIG_HOME", folder.path());
+            environment(command);
+        });
+        let session = harness.start_session(ws.path());
+        assert_eq!(harness.prompt(&session, "hi").text, "done");
+        let mut keys = mock.take_keys();
+        assert!(keys.len() > 1, "a model probe and a prompt: {keys:?}");
+        keys.dedup();
+        keys
+    };
+
+    let (ok, text) = run_cli(folder.path(), &["login", &url], "sk-stored\n");
+    assert!(ok && !text.contains("sk-stored"), "{text}");
+    // It was tried before it was stored.
+    assert_eq!(mock.take_keys(), [bearer("sk-stored")]);
+
+    assert_eq!(keys_of_a_prompt(&|_| {}), [bearer("sk-stored")]);
+    assert_eq!(
+        keys_of_a_prompt(&|command| {
+            command.env("HARNESS_API_KEY", "sk-env");
+        }),
+        [bearer("sk-env")]
+    );
+    assert_eq!(
+        keys_of_a_prompt(&|command| {
+            command.env("HARNESS_API_KEY", "");
+        }),
+        [None]
+    );
+
+    let (_, text) = run_cli(folder.path(), &["--check", "--base-url", &url], "");
+    assert!(text.contains("stored by login") && !text.contains("sk-stored"), "{text}");
+    let (ok, text) = run_cli(folder.path(), &["--print-config", "--base-url", &url], "");
+    assert!(ok && text.contains("<redacted>") && !text.contains("sk-stored"), "{text}");
+
+    assert!(run_cli(folder.path(), &["logout", &url], "").0);
+    assert_eq!(keys_of_a_prompt(&|_| {}), [None]);
+}
+
+#[test]
+fn a_key_that_is_refused_is_neither_stored_nor_shown() {
+    use std::io::{Read, Write};
+    let folder = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            // The second one is cut off in the middle of the key.
+            let body = format!("Incorrect API key: sk-wrong {}sk-wrong", "-".repeat(467));
+            let _ = write!(
+                socket,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    for (url, key, reason) in [
+        (url.as_str(), "sk-wrong", "401"),
+        (url.as_str(), " \n", "no key"),
+        (url.as_str(), "sk-wrong two", "one word"),
+        ("sk-wrong", "", "base URL"),
+    ] {
+        let (ok, text) = run_cli(folder.path(), &["login", url], key);
+        assert!(!ok && text.contains(reason) && !text.contains("sk-w"), "{text}");
+    }
+    assert!(!folder.path().join("acp-harness").exists());
+}
+
+#[test]
+fn a_redirect_to_another_server_is_not_followed() {
+    use std::io::{Read, Write};
+    let folder = tempfile::tempdir().unwrap();
+    let other = MockOpenAi::start(vec![], vec![]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let target = format!("{}/models", other.base_url());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = socket.read(&mut [0; 4096]);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    });
+    let (ok, text) = run_cli(folder.path(), &["login", &url], "sk-key");
+    assert!(!ok && text.contains("307"), "{text}");
+    assert!(other.take_keys().is_empty());
+}
+
+#[test]
+fn a_command_cannot_read_the_stored_keys() {
+    let home = workspace("login-home");
+    let folder = home.path().join(".config/acp-harness");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("credentials.toml"), "[keys]\n\"https://a.test\" = \"KEY-1\"\n").unwrap();
+    std::fs::write(folder.join("config-other.toml"), "api_key = \"KEY-2\"").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(folder.join("credentials.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // As dotfile managers do it: the real file is elsewhere.
+    std::fs::create_dir(home.path().join("dotfiles")).unwrap();
+    std::fs::write(home.path().join("dotfiles/linked"), "api_key = \"KEY-3\"").unwrap();
+    std::os::unix::fs::symlink("../../dotfiles/linked", folder.join("config-linked.toml")).unwrap();
+
+    let command = r#"{"command": "cat .config/acp-harness/* dotfiles/linked; echo ENDED"}"#;
+    let mock = MockOpenAi::start(vec![call("run_command", command)], vec![]);
+    let mut harness = Harness::spawn_with(&config_for(&mock, 10, 0.9), |command| {
+        command.env("HOME", home.path()).env("XDG_CONFIG_HOME", home.path().join(".config"));
+    });
+    let session = harness.start_session(home.path());
+    harness.prompt(&session, "go");
+    let sent = mock.bodies().last().unwrap().to_string();
+    assert!(sent.contains("ENDED") && !sent.contains("KEY-"), "{sent}");
 }
 
 #[test]

@@ -58,6 +58,7 @@ cargo build
 ./target/debug/acp-harness --print-config       # effective config, key redacted
 ./target/debug/acp-harness                      # serve ACP on stdio
 ./target/debug/acp-harness --init-config        # write a commented example config
+./target/debug/acp-harness login <base_url>     # store an API key for all profiles
 ```
 
 Config lives at `$XDG_CONFIG_HOME/acp-harness/config.toml` unless `--config`
